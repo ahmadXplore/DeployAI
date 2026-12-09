@@ -1,0 +1,12 @@
+{
+  "name": "deployai-vite-smoke-test",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "vite": "7.1.12"
+  }
+}

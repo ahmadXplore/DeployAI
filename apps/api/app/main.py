@@ -1,0 +1,506 @@
+import json
+import re
+import shutil
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from .analyzer import ArchiveValidationError, MAX_ARCHIVE_BYTES, analyze_zip
+from .build_config import default_config, validate_config
+from .cloudflare import PREVIEW_BRANCH, DeploymentFailure, cloudflare_status, validate_project_name
+from .storage import ARTIFACTS_DIR, BUILD_SOURCES_DIR, UPLOADS_DIR, connect, initialize, utc_now
+
+
+app = FastAPI(title="DeployAI Local API", version="0.2.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT"],
+    allow_headers=["Content-Type"],
+)
+
+
+class CreateProject(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class UpdateBuildConfig(BaseModel):
+    install_command: str | None = Field(default=None, max_length=100)
+    build_script: str | None = Field(default=None, max_length=64)
+    test_script: str | None = Field(default=None, max_length=64)
+    output_directory: str = Field(max_length=180)
+
+
+class CreateDeployment(BaseModel):
+    project_name: str = Field(min_length=1, max_length=58)
+
+
+def _initialize() -> None:
+    initialize()
+
+
+def _valid_project_id(project_id: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F-]{36}", project_id))
+
+
+@app.on_event("startup")
+def initialize_storage() -> None:
+    _initialize()
+
+
+@app.get("/health")
+def health() -> dict:
+    _initialize()
+    with connect() as connection:
+        worker = connection.execute("SELECT * FROM worker_status WHERE id = 1").fetchone()
+    if worker is None:
+        return {
+            "status": "ok",
+            "worker": {"state": "offline", "message": "Start the build worker."},
+            "cloudflare": cloudflare_status(),
+        }
+    try:
+        seen = datetime.fromisoformat(worker["last_seen"])
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - seen).total_seconds() > 30:
+            return {
+                "status": "ok",
+                "worker": {"state": "offline", "message": "Build worker heartbeat expired."},
+                "cloudflare": cloudflare_status(),
+            }
+    except ValueError:
+        return {
+            "status": "ok",
+            "worker": {"state": "offline", "message": "Invalid worker heartbeat."},
+            "cloudflare": cloudflare_status(),
+        }
+    return {
+        "status": "ok",
+        "worker": {"state": worker["state"], "message": worker["message"]},
+        "cloudflare": cloudflare_status(),
+    }
+
+
+@app.get("/api/v1/projects")
+def list_projects() -> list[dict]:
+    _initialize()
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT id, name, created_at, source_filename, analysis_json FROM projects ORDER BY created_at DESC"
+        ).fetchall()
+    return [_serialize_project(row) for row in rows]
+
+
+@app.post("/api/v1/projects", status_code=201)
+def create_project(payload: CreateProject) -> dict:
+    _initialize()
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Project name cannot be blank.")
+    project_id = str(uuid.uuid4())
+    created_at = utc_now()
+    with connect() as connection:
+        connection.execute(
+            "INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)",
+            (project_id, name, created_at),
+        )
+    return {
+        "id": project_id,
+        "name": name,
+        "created_at": created_at,
+        "source_filename": None,
+        "analysis": None,
+        "build_config": None,
+        "builds": [],
+    }
+
+
+@app.put("/api/v1/projects/{project_id}/source")
+async def upload_source(project_id: str, request: Request, filename: str = "project.zip") -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_ARCHIVE_BYTES:
+                raise HTTPException(status_code=413, detail="ZIP files must be 20 MB or smaller.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_ARCHIVE_BYTES:
+            raise HTTPException(status_code=413, detail="ZIP files must be 20 MB or smaller.")
+    try:
+        analysis = analyze_zip(bytes(data))
+    except ArchiveValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    safe_filename = Path(filename.replace("\\", "/")).name[:120] or "project.zip"
+    destination = UPLOADS_DIR / f"{project_id}-{uuid.uuid4()}.zip"
+    temporary = UPLOADS_DIR / f"{project_id}.{uuid.uuid4().hex}.tmp"
+    temporary.write_bytes(data)
+    temporary.replace(destination)
+    config = default_config(analysis)
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE projects SET source_filename = ?, source_path = ?, analysis_json = ? WHERE id = ?
+            """,
+            (safe_filename, str(destination), json.dumps(analysis), project_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO build_configs
+                (project_id, install_command, build_script, test_script, output_directory, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_id) DO UPDATE SET
+                install_command = excluded.install_command,
+                build_script = excluded.build_script,
+                test_script = excluded.test_script,
+                output_directory = excluded.output_directory,
+                updated_at = excluded.updated_at
+            """,
+            (
+                project_id,
+                config["install_command"],
+                config["build_script"],
+                config["test_script"],
+                config["output_directory"],
+                utc_now(),
+            ),
+        )
+    return {
+        "project_id": project_id,
+        "source_filename": safe_filename,
+        "analysis": analysis,
+        "build_config": config,
+    }
+
+
+@app.put("/api/v1/projects/{project_id}/build-config")
+def update_build_config(project_id: str, payload: UpdateBuildConfig) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        project = connection.execute(
+            "SELECT source_path FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        if not project["source_path"]:
+            raise HTTPException(status_code=409, detail="Upload a source ZIP before configuring a build.")
+        source_path = Path(project["source_path"])
+        try:
+            config = validate_config(source_path.read_bytes(), payload.dict())
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not read the uploaded project source.") from exc
+        except ArchiveValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        connection.execute(
+            """
+            INSERT INTO build_configs
+                (project_id, install_command, build_script, test_script, output_directory, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_id) DO UPDATE SET
+                install_command = excluded.install_command,
+                build_script = excluded.build_script,
+                test_script = excluded.test_script,
+                output_directory = excluded.output_directory,
+                updated_at = excluded.updated_at
+            """,
+            (
+                project_id,
+                config["install_command"],
+                config["build_script"],
+                config["test_script"],
+                config["output_directory"],
+                utc_now(),
+            ),
+        )
+    return config
+
+
+@app.post("/api/v1/projects/{project_id}/builds", status_code=202)
+def create_build(project_id: str) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        project = connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        if not project["source_path"] or not project["analysis_json"]:
+            raise HTTPException(status_code=409, detail="Upload and analyze a project ZIP before building.")
+        analysis = json.loads(project["analysis_json"])
+        if not analysis.get("supported"):
+            raise HTTPException(status_code=422, detail="This project type is not supported by the build worker.")
+        source_path = Path(project["source_path"])
+        if not source_path.is_file():
+            raise HTTPException(status_code=409, detail="The uploaded project ZIP is missing.")
+        config = connection.execute(
+            "SELECT * FROM build_configs WHERE project_id = ?", (project_id,)
+        ).fetchone()
+        if config is None:
+            raise HTTPException(status_code=409, detail="Save a build plan before starting a build.")
+        active = connection.execute(
+            "SELECT id FROM builds WHERE project_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="This project already has a queued or running build.")
+        build_id = str(uuid.uuid4())
+        created_at = utc_now()
+        snapshot_path = BUILD_SOURCES_DIR / f"{build_id}.zip"
+        config_snapshot = {
+            "package_manager": analysis.get("package_manager"),
+            "install_command": config["install_command"],
+            "build_script": config["build_script"],
+            "test_script": config["test_script"],
+            "output_directory": config["output_directory"],
+        }
+        try:
+            shutil.copyfile(source_path, snapshot_path)
+            connection.execute(
+                """
+                INSERT INTO builds
+                    (id, project_id, status, created_at, source_path, analysis_json, config_json)
+                VALUES (?, ?, 'queued', ?, ?, ?, ?)
+                """,
+                (
+                    build_id,
+                    project_id,
+                    created_at,
+                    str(snapshot_path),
+                    project["analysis_json"],
+                    json.dumps(config_snapshot),
+                ),
+            )
+        except OSError as exc:
+            snapshot_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="Could not create an immutable build snapshot.") from exc
+        except sqlite3.Error as exc:
+            snapshot_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="Could not save the queued build.") from exc
+    return {
+        "id": build_id,
+        "project_id": project_id,
+        "status": "queued",
+        "created_at": created_at,
+    }
+
+
+@app.get("/api/v1/builds/{build_id}")
+def get_build(build_id: str) -> dict:
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    with connect() as connection:
+        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        if build is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        stages = connection.execute(
+            "SELECT * FROM build_stages WHERE build_id = ? ORDER BY id", (build_id,)
+        ).fetchall()
+        deployments = connection.execute(
+            "SELECT * FROM deployments WHERE build_id = ? ORDER BY created_at DESC LIMIT 10",
+            (build_id,),
+        ).fetchall()
+    return _serialize_build(build, stages, deployments)
+
+
+@app.post("/api/v1/builds/{build_id}/cancel")
+def cancel_build(build_id: str) -> dict:
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    with connect() as connection:
+        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        if build is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        if build["status"] == "queued":
+            connection.execute(
+                "UPDATE builds SET status = 'cancelled', finished_at = ?, current_stage = NULL WHERE id = ?",
+                (utc_now(), build_id),
+            )
+            status = "cancelled"
+        elif build["status"] == "running":
+            connection.execute("UPDATE builds SET cancel_requested = 1 WHERE id = ?", (build_id,))
+            status = "cancelling"
+        else:
+            status = build["status"]
+    return {"id": build_id, "status": status}
+
+
+@app.post("/api/v1/builds/{build_id}/deployments", status_code=202)
+def create_deployment(build_id: str, payload: CreateDeployment) -> dict:
+    _initialize()
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    try:
+        project_name = validate_project_name(payload.project_name)
+    except DeploymentFailure as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        build = connection.execute(
+            "SELECT status, artifact_path FROM builds WHERE id = ?", (build_id,)
+        ).fetchone()
+        if build is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        if build["status"] != "succeeded" or not build["artifact_path"]:
+            raise HTTPException(status_code=409, detail="Only a successful build artifact can be deployed.")
+        artifact = Path(build["artifact_path"])
+        if not artifact.is_file() or artifact.resolve().parent != ARTIFACTS_DIR.resolve():
+            raise HTTPException(status_code=409, detail="The validated build artifact is missing.")
+        configuration = cloudflare_status()
+        if not configuration["configured"]:
+            raise HTTPException(status_code=503, detail=configuration["message"])
+        active = connection.execute(
+            "SELECT id FROM deployments WHERE build_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            (build_id,),
+        ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="This build already has a queued or running deployment.")
+        deployment_id = str(uuid.uuid4())
+        created_at = utc_now()
+        connection.execute(
+            """
+            INSERT INTO deployments
+                (id, build_id, project_name, branch, status, created_at)
+            VALUES (?, ?, ?, ?, 'queued', ?)
+            """,
+            (deployment_id, build_id, project_name, PREVIEW_BRANCH, created_at),
+        )
+    return {
+        "id": deployment_id,
+        "build_id": build_id,
+        "project_name": project_name,
+        "branch": PREVIEW_BRANCH,
+        "status": "queued",
+        "created_at": created_at,
+    }
+
+
+@app.get("/api/v1/builds/{build_id}/artifacts")
+def download_artifact(build_id: str) -> FileResponse:
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    with connect() as connection:
+        build = connection.execute(
+            "SELECT artifact_path, status FROM builds WHERE id = ?", (build_id,)
+        ).fetchone()
+    if build is None:
+        raise HTTPException(status_code=404, detail="Build not found.")
+    if build["status"] != "succeeded" or not build["artifact_path"]:
+        raise HTTPException(status_code=409, detail="Build artifacts are not available.")
+    artifact = Path(build["artifact_path"])
+    if not artifact.is_file() or artifact.resolve().parent != ARTIFACTS_DIR.resolve():
+        raise HTTPException(status_code=404, detail="Build artifact not found.")
+    return FileResponse(artifact, media_type="application/zip", filename=f"deployai-build-{build_id}.zip")
+
+
+def _serialize_project(row) -> dict:
+    with connect() as connection:
+        config = connection.execute(
+            """
+            SELECT install_command, build_script, test_script, output_directory, updated_at
+            FROM build_configs WHERE project_id = ?
+            """,
+            (row["id"],),
+        ).fetchone()
+        builds = connection.execute(
+            "SELECT * FROM builds WHERE project_id = ? ORDER BY created_at DESC LIMIT 5",
+            (row["id"],),
+        ).fetchall()
+        build_stages = {
+            build["id"]: connection.execute(
+                "SELECT * FROM build_stages WHERE build_id = ? ORDER BY id", (build["id"],)
+            ).fetchall()
+            for build in builds
+        }
+        build_deployments = {
+            build["id"]: connection.execute(
+                "SELECT * FROM deployments WHERE build_id = ? ORDER BY created_at DESC LIMIT 10",
+                (build["id"],),
+            ).fetchall()
+            for build in builds
+        }
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "created_at": row["created_at"],
+        "source_filename": row["source_filename"],
+        "analysis": json.loads(row["analysis_json"]) if row["analysis_json"] else None,
+        "build_config": dict(config) if config else None,
+        "builds": [
+            _serialize_build(build, build_stages[build["id"]], build_deployments[build["id"]])
+            for build in builds
+        ],
+    }
+
+
+def _serialize_build(build, stages, deployments) -> dict:
+    artifact_path = build["artifact_path"]
+    artifact_available = bool(
+        build["status"] == "succeeded"
+        and artifact_path
+        and Path(artifact_path).is_file()
+        and Path(artifact_path).resolve().parent == ARTIFACTS_DIR.resolve()
+    )
+    return {
+        "id": build["id"],
+        "project_id": build["project_id"],
+        "status": build["status"],
+        "current_stage": build["current_stage"],
+        "created_at": build["created_at"],
+        "started_at": build["started_at"],
+        "finished_at": build["finished_at"],
+        "cancel_requested": bool(build["cancel_requested"]),
+        "error": build["error"],
+        "artifact_available": artifact_available,
+        "artifact_url": f"/api/v1/builds/{build['id']}/artifacts" if artifact_available else None,
+        "deployments": [
+            {
+                "id": deployment["id"],
+                "project_name": deployment["project_name"],
+                "branch": deployment["branch"],
+                "status": deployment["status"],
+                "created_at": deployment["created_at"],
+                "finished_at": deployment["finished_at"],
+                "deployment_url": deployment["deployment_url"],
+                "error": deployment["error"],
+                "log": deployment["log_text"],
+            }
+            for deployment in deployments
+        ],
+        "stages": [
+            {
+                "name": stage["stage_name"],
+                "status": stage["status"],
+                "started_at": stage["started_at"],
+                "finished_at": stage["finished_at"],
+                "exit_code": stage["exit_code"],
+                "log": stage["log_text"],
+                "error": stage["error"],
+            }
+            for stage in stages
+        ],
+    }

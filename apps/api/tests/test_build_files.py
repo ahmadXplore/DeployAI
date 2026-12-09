@@ -1,0 +1,61 @@
+import io
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from app.analyzer import ArchiveValidationError
+from app.build_files import create_artifact, extract_project, sanitize_log
+
+
+def make_zip(files: dict[str, str]) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return output.getvalue()
+
+
+class BuildFilesTests(unittest.TestCase):
+    def test_extracts_only_the_detected_wrapper_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "source"
+            extract_project(
+                make_zip({"portfolio/index.html": "<h1>Hi</h1>", "readme.txt": "not in the wrapper"}),
+                destination,
+                "portfolio",
+            )
+            self.assertTrue((destination / "index.html").is_file())
+            self.assertFalse((destination / "readme.txt").exists())
+
+    def test_rejects_traversal_before_extracting(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "source"
+            with self.assertRaisesRegex(ArchiveValidationError, "unsafe file path"):
+                extract_project(make_zip({"../outside.txt": "no"}), destination, None)
+            self.assertFalse((Path(temporary) / "outside.txt").exists())
+
+    def test_artifact_excludes_environment_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dist"
+            root.mkdir()
+            (root / "index.html").write_text("<h1>Hi</h1>", encoding="utf-8")
+            (root / ".env.production").write_text("API_KEY=not-for-artifact", encoding="utf-8")
+            artifact_path = Path(temporary) / "artifact.zip"
+            file_count, _ = create_artifact(root, artifact_path)
+            with zipfile.ZipFile(artifact_path) as artifact:
+                self.assertEqual(file_count, 1)
+                self.assertEqual(artifact.namelist(), ["index.html"])
+
+    def test_redacts_credentials_and_limits_log_size(self) -> None:
+        redacted = sanitize_log("Authorization: Bearer abc123\nAPI_KEY=top-secret")
+        self.assertNotIn("abc123", redacted)
+        self.assertNotIn("top-secret", redacted)
+        self.assertIn("[REDACTED]", redacted)
+        limited = sanitize_log("x" * (512 * 1024 + 20))
+        self.assertLessEqual(len(limited.encode()), 512 * 1024 + 40)
+        self.assertIn("log truncated", limited)
+
+
+if __name__ == "__main__":
+    unittest.main()

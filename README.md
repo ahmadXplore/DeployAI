@@ -1,0 +1,99 @@
+# DeployAI
+
+DeployAI is an AI-assisted CI/CD platform. This repository implements its local project-analysis, isolated-build, and Cloudflare Pages preview-deployment milestones.
+
+## Current milestone
+
+- Create projects and upload ZIP files through the dashboard.
+- Validate ZIP paths, file counts, compressed/uncompressed sizes, and compression ratios before storing them.
+- Detect static HTML, React + Vite, and Next.js projects configured for static export.
+- Review the detected install/build plan and optionally select a test script.
+- Queue builds in SQLite; persist attempts, stage statuses, sanitized logs, and outcomes.
+- Build Node.js projects in disposable Docker containers with a non-root user, read-only container root, no Docker socket or host credential mounts, and CPU, memory, process, and time limits.
+- Validate and download a bounded ZIP of build output. Environment files, dependency directories, and unsafe paths are excluded or rejected.
+- Static HTML projects do not execute code and can produce an artifact without Docker.
+- Deploy successful build artifacts to an existing Cloudflare Pages project as a preview on the `deployai-preview` branch.
+
+**Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Only build projects you trust, keep the app bound to localhost, run one worker, and do not expose this unauthenticated MVP to other users or the public internet. Deployments upload the validated artifact to Cloudflare and create a public preview URL.
+
+## Run locally
+
+Requirements: Python 3.10+, Node.js 20.9+, npm, and Docker Desktop with its engine running for Node.js builds.
+
+Open **three PowerShell terminals** from the repository root.
+
+The API and worker load local settings from the repository-root `.env` file. If it is missing, copy `.env.example` to `.env`. The real `.env` is ignored by Git; fill in its Cloudflare placeholders only if you want to deploy previews. The dashboard uses `http://127.0.0.1:8000` by default, so no frontend environment setting is required for this setup.
+
+Terminal 1 — API:
+
+```powershell
+cd apps\api
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Terminal 2 — build worker:
+
+```powershell
+cd apps\api
+python -m app.worker
+```
+
+Run only one worker. It polls the local SQLite build and deployment queues. The first Node.js build may need to download the `node:22-bookworm-slim` image.
+
+Terminal 3 — dashboard:
+
+```powershell
+cd apps\web
+npm install
+npm run dev
+```
+
+Open http://localhost:3000. The API health check is at http://127.0.0.1:8000/health and its interactive API documentation is at http://127.0.0.1:8000/docs.
+
+Set `DEPLOYAI_DATA_DIR` in `.env` if you want to change the database, uploaded ZIPs, immutable per-build source snapshots, workspaces, and build artifacts location; use an absolute path and leave it blank to use `apps/api/data`. Both API and worker must use the same directory. ZIP uploads are limited to 20 MB; individual files to 25 MB; total extracted contents to 100 MB; and an archive to 2,000 entries. Each build container is limited to 1 CPU, 1 GiB RAM with no additional swap, 128 processes, and 15 minutes; the worker enforces a 2 GiB/50,000-entry workspace limit and a 100 MB artifact limit. Source snapshots, logs, and successful artifacts are retained in local storage, so disk usage accumulates until the data directory is manually cleaned.
+
+## Configure Cloudflare Pages previews
+
+1. Install the pinned Wrangler CLI globally before configuring credentials:
+
+   ```powershell
+   npm install --global wrangler@4.172.1
+   ```
+
+2. Create a Cloudflare API token restricted to the account and **Pages: Edit** permission. Find the account ID in the Cloudflare dashboard.
+3. Edit the repository-root `.env` file and fill in the Cloudflare token and account ID values. Both the API and worker load this same file automatically when they start. The account ID is a 32-character hexadecimal value.
+
+   The `.env` file is plain text on your computer. It is ignored by Git, but anyone with access to your computer can read it. Keep it private and do not paste its contents into chat or commit it. The credentials are not stored in DeployAI's database or sent to the browser; they are passed to the local Wrangler process.
+4. Restart the API and worker after editing `.env`. The dashboard should report that Cloudflare Pages previews are ready.
+5. After a successful build, enter the name of an **existing** Pages project and choose **Deploy preview**. DeployAI uses the `deployai-preview` branch, records the status and sanitized log locally, and displays the returned preview URL. It does not create Pages projects or deploy to the production branch.
+
+## Try a build
+
+1. In the dashboard, create a project and upload a ZIP containing a supported static HTML, React + Vite, or statically exported Next.js project.
+2. Review and save the install command, build script, optional test script, and output directory.
+3. Start Docker Desktop and the API, worker, and web app.
+4. Choose **Build project**. Follow the queued/running stages and inspect logs or errors.
+5. On success, download the build artifact ZIP or enter an existing Cloudflare Pages project name and deploy a preview.
+
+The worker performs static-file copies without Docker because no uploaded code needs to execute. Node.js projects require a reachable Docker Engine.
+
+## Tests and checks
+
+```powershell
+cd apps\api
+python -m unittest discover -s tests -v
+```
+
+```powershell
+cd apps\web
+npm run build
+npm audit
+```
+
+## Remaining roadmap
+
+1. Authentication, project ownership, and authorization.
+2. AI diagnosis, GitHub integration, custom domains, and backend providers.
+
+Do not enable public multi-user builds before adding authentication and stronger worker isolation, resource/egress controls, abuse limits, and a security review.

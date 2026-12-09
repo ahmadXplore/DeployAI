@@ -1,0 +1,9 @@
+.next/
+node_modules/
+__pycache__/
+*.py[cod]
+apps/api/data/
+.env
+.env.*
+!.env.example
+.venv/
