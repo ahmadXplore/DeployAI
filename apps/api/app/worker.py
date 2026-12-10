@@ -4,14 +4,15 @@ import os
 import queue
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from .analyzer import ArchiveValidationError, analyze_zip
 from .build_files import MAX_LOG_BYTES, create_artifact, extract_project, sanitize_log
@@ -135,11 +136,11 @@ def _recover_interrupted_deployments() -> None:
         )
 
 
-def _claim_build() -> sqlite3.Row | None:
+def _claim_build() -> Mapping[str, Any] | None:
     with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.begin_write()
         row = connection.execute(
-            "SELECT id FROM builds WHERE status = 'queued' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM builds WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
         ).fetchone()
         if row is None:
             connection.commit()
@@ -154,11 +155,11 @@ def _claim_build() -> sqlite3.Row | None:
         return result
 
 
-def _claim_deployment() -> sqlite3.Row | None:
+def _claim_deployment() -> Mapping[str, Any] | None:
     with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.begin_write()
         row = connection.execute(
-            "SELECT id FROM deployments WHERE status = 'queued' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM deployments WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
         ).fetchone()
         if row is None:
             connection.commit()
@@ -468,7 +469,7 @@ def _run_container_stage(build_id: str, workspace: Path, stage: str, entrypoint:
     _finish_stage(build_id, stage, "succeeded", log_text, exit_code=exit_code)
 
 
-def _run_build(build: sqlite3.Row, docker_ready: bool) -> None:
+def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
     build_id = build["id"]
     project_id = build["project_id"]
     workspace: Path | None = None
@@ -616,7 +617,7 @@ def _run_build(build: sqlite3.Row, docker_ready: bool) -> None:
         _set_worker_status(state, message)
 
 
-def _run_deployment(deployment: sqlite3.Row) -> None:
+def _run_deployment(deployment: Mapping[str, Any]) -> None:
     deployment_id = deployment["id"]
     try:
         with connect() as connection:

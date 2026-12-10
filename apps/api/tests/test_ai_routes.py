@@ -52,7 +52,9 @@ class AIRouteTests(unittest.TestCase):
 
     def test_project_summary_uses_saved_analysis_without_reading_source_files(self) -> None:
         with patch.object(main, "summarize_project", return_value="Project summary") as summarize:
-            response = main.create_ai_summary(PROJECT_ID, main.AIRequest(provider="ollama"))
+            response = main.create_ai_summary(
+                PROJECT_ID, main.AIRequest(provider="ollama"), storage.LOCAL_OWNER_ID
+            )
 
         self.assertEqual(response, {"provider": "ollama", "summary": "Project summary"})
         self.assertEqual(summarize.call_args.args[0], ANALYSIS)
@@ -65,7 +67,9 @@ class AIRouteTests(unittest.TestCase):
                 (BUILD_ID, "build", "failed", 1, "Module not found"),
             )
         with patch.object(main, "diagnose_build", return_value="Likely missing dependency") as diagnose:
-            response = main.create_ai_diagnosis(BUILD_ID, main.AIRequest(provider="groq"))
+            response = main.create_ai_diagnosis(
+                BUILD_ID, main.AIRequest(provider="groq"), storage.LOCAL_OWNER_ID
+            )
 
         self.assertEqual(response, {"provider": "groq", "diagnosis": "Likely missing dependency"})
         self.assertEqual(diagnose.call_args.args[0], ANALYSIS)
@@ -75,13 +79,17 @@ class AIRouteTests(unittest.TestCase):
         with storage.connect() as connection:
             connection.execute("UPDATE builds SET status = 'succeeded' WHERE id = ?", (BUILD_ID,))
         with self.assertRaises(HTTPException) as raised:
-            main.create_ai_diagnosis(BUILD_ID, main.AIRequest(provider="groq"))
+            main.create_ai_diagnosis(
+                BUILD_ID, main.AIRequest(provider="groq"), storage.LOCAL_OWNER_ID
+            )
         self.assertEqual(raised.exception.status_code, 409)
 
     def test_ai_provider_errors_are_reported_as_service_errors(self) -> None:
         with patch.object(main, "summarize_project", side_effect=main.AIUnavailableError("Start Ollama.")):
             with self.assertRaises(HTTPException) as raised:
-                main.create_ai_summary(PROJECT_ID, main.AIRequest(provider="ollama"))
+                main.create_ai_summary(
+                    PROJECT_ID, main.AIRequest(provider="ollama"), storage.LOCAL_OWNER_ID
+                )
         self.assertEqual(raised.exception.status_code, 503)
         self.assertEqual(raised.exception.detail, "Start Ollama.")
 

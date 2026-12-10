@@ -50,7 +50,8 @@ class GitHubImportAPITests(unittest.TestCase):
                 main.ImportGitHubProject(
                     name="Imported site",
                     repository_url="https://github.com/octo/demo",
-                )
+                ),
+                storage.LOCAL_OWNER_ID,
             )
 
         self.assertEqual(result["name"], "Imported site")
@@ -59,12 +60,13 @@ class GitHubImportAPITests(unittest.TestCase):
         self.assertEqual(result["build_config"]["output_directory"], ".")
         with storage.connect() as connection:
             project = connection.execute(
-                "SELECT source_path FROM projects WHERE id = ?", (result["id"],)
+                "SELECT source_path, owner_id FROM projects WHERE id = ?", (result["id"],)
             ).fetchone()
             builds = connection.execute(
                 "SELECT COUNT(*) AS count FROM builds WHERE project_id = ?", (result["id"],)
             ).fetchone()["count"]
         self.assertEqual(Path(project["source_path"]).read_bytes(), archive.data)
+        self.assertEqual(project["owner_id"], storage.LOCAL_OWNER_ID)
         self.assertEqual(builds, 0)
 
     def test_github_errors_keep_their_clear_status_and_do_not_create_projects(self) -> None:
@@ -78,7 +80,8 @@ class GitHubImportAPITests(unittest.TestCase):
                     main.ImportGitHubProject(
                         name="Private site",
                         repository_url="https://github.com/octo/private",
-                    )
+                    ),
+                    storage.LOCAL_OWNER_ID,
                 )
         self.assertEqual(raised.exception.status_code, 404)
         self.assertEqual(raised.exception.detail, "Only public repositories can be imported.")
@@ -94,7 +97,8 @@ class GitHubImportAPITests(unittest.TestCase):
                     main.ImportGitHubProject(
                         name="Invalid archive",
                         repository_url="https://github.com/octo/demo",
-                    )
+                    ),
+                    storage.LOCAL_OWNER_ID,
                 )
         self.assertEqual(raised.exception.status_code, 422)
         with storage.connect() as connection:
@@ -111,7 +115,8 @@ class GitHubImportAPITests(unittest.TestCase):
                     main.ImportGitHubProject(
                         name="Imported site",
                         repository_url="https://github.com/octo/demo",
-                    )
+                    ),
+                    storage.LOCAL_OWNER_ID,
                 )
         self.assertEqual(raised.exception.status_code, 500)
         self.assertEqual(list(self.uploads.glob("*")), [])

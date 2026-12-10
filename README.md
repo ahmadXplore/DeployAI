@@ -16,7 +16,7 @@ DeployAI is an AI-assisted CI/CD platform. This repository implements local proj
 - Generate project summaries and failed-build suggestions with local Ollama or hosted Groq. AI suggestions are advisory and never modify source code or run commands.
 - Deploy successful build artifacts to an existing Cloudflare Pages project as a preview on the `deployai-preview` branch.
 
-**Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Only build projects you trust, keep the app bound to localhost, run one worker, and do not expose this unauthenticated MVP to other users or the public internet. Deployments upload the validated artifact to Cloudflare and create a public preview URL.
+**Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Local mode is unauthenticated and must stay bound to localhost. Neon Auth adds login and owner-scoped API access, but does not make user-controlled builds safe for public hosting; run one worker and do not accept public builds yet. Deployments upload the validated artifact to Cloudflare and create a public preview URL.
 
 ## Run locally
 
@@ -51,9 +51,31 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. The API health check is at http://127.0.0.1:8000/health and its interactive API documentation is at http://127.0.0.1:8000/docs.
+Open http://localhost:3000. The API health check is at http://127.0.0.1:8000/health and its interactive API documentation is at http://127.0.0.1:8000/docs. Local mode uses a single fixed development owner and does not authenticate users; bind services to localhost only.
 
 Set `DEPLOYAI_DATA_DIR` in `.env` if you want to change the database, uploaded ZIPs, immutable per-build source snapshots, workspaces, and build artifacts location; use an absolute path and leave it blank to use `apps/api/data`. Both API and worker must use the same directory. ZIP uploads are limited to 20 MB; individual files to 25 MB; total extracted contents to 100 MB; and an archive to 2,000 entries. Each build container is limited to 1 CPU, 1 GiB RAM with no additional swap, 128 processes, and 15 minutes; the worker enforces a 2 GiB/50,000-entry workspace limit and a 100 MB artifact limit. Source snapshots, logs, and successful artifacts are retained in local storage, so disk usage accumulates until the data directory is manually cleaned.
+
+## Configure managed accounts
+
+The app supports optional Neon Managed Auth with Postgres-backed project ownership. This repository does not provision a Neon project or migrate existing SQLite projects.
+
+1. Create a Neon project in an AWS region and enable Managed Auth for its branch. Keep `DATABASE_URL` pooled where available. Managed Auth cannot be enabled on projects using IP Allow or Private Networking.
+2. Set these values in the repository-root `.env`:
+
+   ```env
+   DATABASE_URL=postgresql://...
+   DEPLOYAI_AUTH_MODE=neon
+   NEON_AUTH_BASE_URL=https://your-neon-auth-url.neon.tech
+   NEON_AUTH_JWKS_URL=
+   NEON_AUTH_COOKIE_SECRET=replace-with-at-least-32-random-characters
+   NEXT_PUBLIC_API_URL=https://your-api.example
+   DEPLOYAI_WEB_ORIGINS=http://localhost:3000,https://your-app.example
+   ```
+
+   `NEON_AUTH_JWKS_URL` can be left blank to use the standard JWKS endpoint derived from `NEON_AUTH_BASE_URL`. Set `NEXT_PUBLIC_API_URL` to the public API origin when the web app and API are hosted separately; leave it blank for the local default. Generate a unique cookie secret and keep all credentials out of Git and chat. The Next.js app reads this root `.env` during startup/build; the API reads it on startup.
+3. Restart the API and web app. Create an account at `/auth`; signed-in requests carry a Neon JWT to the API, which verifies the signature, issuer, audience, and expiry before applying owner-scoped access. Local SQLite data is not copied into Postgres.
+
+This is an authentication and ownership foundation, not a public hosting launch. Uploaded sources, build workspaces, and artifacts still use local disk and need durable shared storage for multi-host deployment. Builds still execute user-controlled scripts in Docker with unrestricted outbound network access and a shared host kernel. Stronger isolation, abuse controls, durable storage, deployment credential design, and a security review are required before accepting public users or builds.
 
 ## Configure Cloudflare Pages previews
 
@@ -117,7 +139,8 @@ npm audit
 
 ## Remaining roadmap
 
-1. Authentication, project ownership, and authorization.
-2. Private-repository OAuth, GitHub webhooks, custom domains, and backend providers.
+1. Deploy managed accounts and Postgres in a hosted environment; add durable shared object storage for sources and artifacts.
+2. Harden public builds with stronger worker isolation, resource and egress controls, abuse limits, and a security review.
+3. Private-repository OAuth, GitHub webhooks, custom domains, and user-managed deployment providers.
 
-Do not enable public multi-user builds before adding authentication and stronger worker isolation, resource/egress controls, abuse limits, and a security review.
+Authentication and owner-based API authorization are implemented, but public multi-user builds remain unsupported until the remaining security and storage work is complete.

@@ -2,7 +2,11 @@
 
 import { ChangeEvent, FormEvent, useCallback, useEffect, useId, useState } from "react";
 
+import { apiFetch } from "@/lib/api";
+import { authClient } from "@/lib/auth/client";
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
+const managedAuthEnabled = process.env.NEXT_PUBLIC_DEPLOYAI_AUTH_MODE === "neon";
 
 type Analysis = {
   framework: string;
@@ -95,10 +99,13 @@ export default function Home() {
   const [aiErrors, setAIErrors] = useState<Record<string, string>>({});
   const [buildingProject, setBuildingProject] = useState<string | null>(null);
   const [deployingBuild, setDeployingBuild] = useState<string | null>(null);
+  const [downloadingBuild, setDownloadingBuild] = useState<string | null>(null);
+  const [userEmail, setUserEmail] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
 
   const refreshProjects = useCallback(async () => {
     try {
-      const response = await fetch(`${API_URL}/api/v1/projects`, { cache: "no-store" });
+      const response = await apiFetch(`${API_URL}/api/v1/projects`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Could not load projects (${response.status}).`);
       setProjects(await response.json());
       setApiConnected(true);
@@ -122,6 +129,24 @@ export default function Home() {
   useEffect(() => {
     void refreshProjects();
   }, [refreshProjects]);
+
+  useEffect(() => {
+    if (!managedAuthEnabled) return;
+    let active = true;
+    void authClient.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) {
+        setError(error.message || "Could not load your account.");
+        return;
+      }
+      setUserEmail(data?.user?.email ?? "");
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : "Could not load your account.");
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!projects.some((project) => project.builds.some((build) =>
@@ -148,7 +173,7 @@ export default function Home() {
         throw new Error("Enter a GitHub repository URL before specifying a branch.");
       }
       if (githubRepository.trim()) {
-        const importResponse = await fetch(`${API_URL}/api/v1/projects/github`, {
+        const importResponse = await apiFetch(`${API_URL}/api/v1/projects/github`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -159,7 +184,7 @@ export default function Home() {
         });
         if (!importResponse.ok) throw new Error(await responseMessage(importResponse));
       } else {
-        const createResponse = await fetch(`${API_URL}/api/v1/projects`, {
+        const createResponse = await apiFetch(`${API_URL}/api/v1/projects`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name }),
@@ -167,7 +192,7 @@ export default function Home() {
         if (!createResponse.ok) throw new Error(await responseMessage(createResponse));
         const project: Project = await createResponse.json();
         if (file) {
-          const uploadResponse = await fetch(
+          const uploadResponse = await apiFetch(
             `${API_URL}/api/v1/projects/${project.id}/source?filename=${encodeURIComponent(file.name)}`,
             { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
           );
@@ -189,7 +214,7 @@ export default function Home() {
   }
 
   async function saveBuildConfig(projectId: string, config: BuildConfig) {
-    const response = await fetch(`${API_URL}/api/v1/projects/${projectId}/build-config`, {
+    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/build-config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(config),
@@ -202,7 +227,7 @@ export default function Home() {
     setBuildingProject(projectId);
     setError("");
     try {
-      const response = await fetch(`${API_URL}/api/v1/projects/${projectId}/builds`, { method: "POST" });
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/builds`, { method: "POST" });
       if (!response.ok) throw new Error(await responseMessage(response));
       await refreshProjects();
     } catch (reason) {
@@ -214,7 +239,7 @@ export default function Home() {
 
   async function cancelBuild(buildId: string) {
     try {
-      const response = await fetch(`${API_URL}/api/v1/builds/${buildId}/cancel`, { method: "POST" });
+      const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/cancel`, { method: "POST" });
       if (!response.ok) throw new Error(await responseMessage(response));
       await refreshProjects();
     } catch (reason) {
@@ -226,7 +251,7 @@ export default function Home() {
     setDeployingBuild(buildId);
     setError("");
     try {
-      const response = await fetch(`${API_URL}/api/v1/builds/${buildId}/deployments`, {
+      const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/deployments`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_name: projectName }),
@@ -244,7 +269,7 @@ export default function Home() {
     setAIBusy(key);
     setAIErrors((previous) => ({ ...previous, [key]: "" }));
     try {
-      const response = await fetch(`${API_URL}${path}`, {
+      const response = await apiFetch(`${API_URL}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider: aiProvider }),
@@ -262,6 +287,38 @@ export default function Home() {
     }
   }
 
+  async function downloadArtifact(buildId: string, artifactUrl: string) {
+    setDownloadingBuild(buildId);
+    setError("");
+    try {
+      const response = await apiFetch(`${API_URL}${artifactUrl}`);
+      if (!response.ok) throw new Error(await responseMessage(response));
+      const objectUrl = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `deployai-build-${buildId}.zip`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not download the build artifact.");
+    } finally {
+      setDownloadingBuild(null);
+    }
+  }
+
+  async function signOut() {
+    setSigningOut(true);
+    setError("");
+    try {
+      const { error: signOutError } = await authClient.signOut();
+      if (signOutError) throw new Error(signOutError.message || "Could not sign out.");
+      window.location.assign("/auth");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not sign out.");
+      setSigningOut(false);
+    }
+  }
+
   return (
     <main className="shell">
       <aside className="sidebar">
@@ -273,7 +330,7 @@ export default function Home() {
         <button className="nav-item active"><span className="nav-icon">▦</span> Projects</button>
         <button className="nav-item" disabled><span className="nav-icon">◷</span> Deployments</button>
         <div className="sidebar-bottom">
-          <div className="local-badge"><span /> Local development</div>
+          <div className="local-badge"><span /> {managedAuthEnabled ? "Managed accounts" : "Local development"}</div>
           <p>Early access<br />MVP foundation</p>
         </div>
       </aside>
@@ -284,6 +341,12 @@ export default function Home() {
           <div className="topbar-right">
             <span className={apiConnected ? "status-dot" : "status-dot offline"} />
             {apiConnected ? "API connected" : "API unavailable"}
+            {managedAuthEnabled && <span className="account-controls">
+              <span className="account-email">{userEmail || "Account"}</span>
+              <button className="text-button" onClick={() => void signOut()} disabled={signingOut}>
+                {signingOut ? "Signing out…" : "Sign out"}
+              </button>
+            </span>}
             <span className="worker-indicator" title={workerStatus.message}>
               <span className={workerStatus.state === "ready" ? "status-dot" : "status-dot offline"} />
               {workerStatus.state === "ready" ? "Worker ready" : workerStatus.state === "docker_unavailable" ? "Docker unavailable" : "Worker offline"}
@@ -298,7 +361,7 @@ export default function Home() {
               <h1>Projects</h1>
               <p className="subtitle">Bring your code. We’ll map the path to production.</p>
             </div>
-            <div className="phase-pill"><span>PHASE 6</span> GitHub import</div>
+            <div className="phase-pill"><span>PHASE 7</span> Accounts</div>
           </div>
 
           <section className="intro-card">
@@ -406,7 +469,13 @@ export default function Home() {
                     <div className="build-entry-heading">
                       <span className={`tag ${build.status === "succeeded" ? "tag-ready" : build.status === "failed" ? "tag-failed" : build.status === "cancelled" ? "tag-draft" : "tag-review"}`}>{build.cancel_requested ? "cancelling" : build.status}{build.current_stage ? ` · ${build.current_stage.replaceAll("_", " ")}` : ""}</span>
                       {build.status === "running" && !build.cancel_requested && <button className="text-button" onClick={() => void cancelBuild(build.id)}>Cancel</button>}
-                      {build.artifact_available && build.artifact_url && <a className="text-button" href={`${API_URL}${build.artifact_url}`}>Download artifact</a>}
+                      {build.artifact_available && build.artifact_url && <button
+                        className="text-button"
+                        onClick={() => void downloadArtifact(build.id, build.artifact_url!)}
+                        disabled={downloadingBuild === build.id}
+                      >
+                        {downloadingBuild === build.id ? "Preparing download…" : "Download artifact"}
+                      </button>}
                     </div>
                     {build.error && <div className="build-error">{build.error}</div>}
                     {build.status === "failed" && <div className="ai-actions">
@@ -463,7 +532,7 @@ export default function Home() {
 
           {projects.length === 0 && !error && <div className="empty-note">Your projects will appear here after you create one.</div>}
 
-          <footer className="safety-note"><span>♢</span><p><strong>Local-only builds and deployments.</strong> Build scripts run in disposable Docker containers with resource limits and no host credentials. Cloudflare and Groq credentials stay in the local API environment and are never sent to the browser or build container. Builds and deployments require outbound network access. This unauthenticated MVP is not designed for public or multi-user use.</p></footer>
+          <footer className="safety-note"><span>♢</span><p><strong>Build safety still matters.</strong> Build scripts run in disposable Docker containers with resource limits and no host credentials. Cloudflare and Groq credentials stay in the API environment and are never sent to the browser or build container. Builds require outbound network access. Authentication and project ownership do not make public builds safe; stronger worker isolation, resource and egress controls, abuse limits, and a security review are still required before public multi-user use.</p></footer>
         </div>
       </section>
     </main>

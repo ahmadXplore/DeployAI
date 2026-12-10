@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -7,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -19,20 +20,38 @@ from .ai_assistant import (
     provider_status,
     summarize_project,
 )
+from .auth import current_owner_id, validate_auth_configuration
 from .analyzer import ArchiveValidationError, MAX_ARCHIVE_BYTES, analyze_zip
 from .build_config import default_config, validate_config
 from .cloudflare import PREVIEW_BRANCH, DeploymentFailure, cloudflare_status, validate_project_name
 from .github_import import GitHubImportError, download_public_repository
-from .storage import ARTIFACTS_DIR, BUILD_SOURCES_DIR, UPLOADS_DIR, connect, initialize, utc_now
+from .storage import (
+    ARTIFACTS_DIR,
+    BUILD_SOURCES_DIR,
+    DatabaseError,
+    DatabaseIntegrityError,
+    UPLOADS_DIR,
+    connect,
+    initialize,
+    utc_now,
+)
 
 
-app = FastAPI(title="DeployAI Local API", version="0.2.0")
+web_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "DEPLOYAI_WEB_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+app = FastAPI(title="DeployAI API", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=web_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -62,6 +81,7 @@ class AIRequest(BaseModel):
 
 
 def _initialize() -> None:
+    validate_auth_configuration()
     initialize()
 
 
@@ -113,17 +133,24 @@ def health() -> dict:
 
 
 @app.get("/api/v1/projects")
-def list_projects() -> list[dict]:
+def list_projects(owner_id: str = Depends(current_owner_id)) -> list[dict]:
     _initialize()
     with connect() as connection:
         rows = connection.execute(
-            "SELECT id, name, created_at, source_filename, analysis_json FROM projects ORDER BY created_at DESC"
+            """
+            SELECT id, name, created_at, source_filename, analysis_json FROM projects
+            WHERE owner_id = ? ORDER BY created_at DESC
+            """,
+            (owner_id,),
         ).fetchall()
     return [_serialize_project(row) for row in rows]
 
 
 @app.post("/api/v1/projects", status_code=201)
-def create_project(payload: CreateProject) -> dict:
+def create_project(
+    payload: CreateProject,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     name = payload.name.strip()
     if not name:
@@ -132,8 +159,8 @@ def create_project(payload: CreateProject) -> dict:
     created_at = utc_now()
     with connect() as connection:
         connection.execute(
-            "INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)",
-            (project_id, name, created_at),
+            "INSERT INTO projects (id, owner_id, name, created_at) VALUES (?, ?, ?, ?)",
+            (project_id, owner_id, name, created_at),
         )
     return {
         "id": project_id,
@@ -148,6 +175,7 @@ def create_project(payload: CreateProject) -> dict:
 
 def _store_project_source(
     project_id: str,
+    owner_id: str,
     data: bytes,
     analysis: dict,
     filename: str,
@@ -168,21 +196,22 @@ def _store_project_source(
                     """
                     UPDATE projects
                     SET source_filename = ?, source_path = ?, analysis_json = ?
-                    WHERE id = ?
+                    WHERE id = ? AND owner_id = ?
                     """,
-                    (safe_filename, str(destination), json.dumps(analysis), project_id),
+                    (safe_filename, str(destination), json.dumps(analysis), project_id, owner_id),
                 )
                 if updated.rowcount != 1:
-                    raise sqlite3.IntegrityError("Project not found.")
+                    raise DatabaseIntegrityError("Project not found.")
             else:
                 connection.execute(
                     """
                     INSERT INTO projects
-                        (id, name, created_at, source_filename, source_path, analysis_json)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (id, owner_id, name, created_at, source_filename, source_path, analysis_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         project_id,
+                        owner_id,
                         project_name,
                         created_at or utc_now(),
                         safe_filename,
@@ -211,7 +240,7 @@ def _store_project_source(
                     utc_now(),
                 ),
             )
-    except (OSError, sqlite3.Error):
+    except (OSError, DatabaseError, sqlite3.Error):
         temporary.unlink(missing_ok=True)
         destination.unlink(missing_ok=True)
         raise
@@ -219,12 +248,20 @@ def _store_project_source(
 
 
 @app.put("/api/v1/projects/{project_id}/source")
-async def upload_source(project_id: str, request: Request, filename: str = "project.zip") -> dict:
+async def upload_source(
+    project_id: str,
+    request: Request,
+    filename: str = "project.zip",
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
-        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found.")
 
@@ -247,10 +284,12 @@ async def upload_source(project_id: str, request: Request, filename: str = "proj
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
-        safe_filename, config = _store_project_source(project_id, bytes(data), analysis, filename)
+        safe_filename, config = _store_project_source(
+            project_id, owner_id, bytes(data), analysis, filename
+        )
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Could not store the uploaded project ZIP.") from exc
-    except sqlite3.Error as exc:
+    except (DatabaseError, sqlite3.Error) as exc:
         raise HTTPException(status_code=500, detail="Could not save the project analysis.") from exc
     return {
         "project_id": project_id,
@@ -261,7 +300,10 @@ async def upload_source(project_id: str, request: Request, filename: str = "proj
 
 
 @app.post("/api/v1/projects/github", status_code=201)
-def import_github_project(payload: ImportGitHubProject) -> dict:
+def import_github_project(
+    payload: ImportGitHubProject,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     name = payload.name.strip()
     if not name:
@@ -280,6 +322,7 @@ def import_github_project(payload: ImportGitHubProject) -> dict:
     try:
         source_filename, config = _store_project_source(
             project_id,
+            owner_id,
             repository.data,
             analysis,
             repository.filename,
@@ -288,7 +331,7 @@ def import_github_project(payload: ImportGitHubProject) -> dict:
         )
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Could not store the GitHub repository archive.") from exc
-    except sqlite3.Error as exc:
+    except (DatabaseError, sqlite3.Error) as exc:
         raise HTTPException(status_code=500, detail="Could not save the imported GitHub project.") from exc
     return {
         "id": project_id,
@@ -302,14 +345,19 @@ def import_github_project(payload: ImportGitHubProject) -> dict:
 
 
 @app.put("/api/v1/projects/{project_id}/build-config")
-def update_build_config(project_id: str, payload: UpdateBuildConfig) -> dict:
+def update_build_config(
+    project_id: str,
+    payload: UpdateBuildConfig,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.begin_write()
         project = connection.execute(
-            "SELECT source_path FROM projects WHERE id = ?", (project_id,)
+            "SELECT source_path FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE",
+            (project_id, owner_id),
         ).fetchone()
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -347,13 +395,16 @@ def update_build_config(project_id: str, payload: UpdateBuildConfig) -> dict:
 
 
 @app.post("/api/v1/projects/{project_id}/builds", status_code=202)
-def create_build(project_id: str) -> dict:
+def create_build(project_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
     _initialize()
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        project = connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        connection.begin_write()
+        project = connection.execute(
+            "SELECT * FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE",
+            (project_id, owner_id),
+        ).fetchone()
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
         if not project["source_path"] or not project["analysis_json"]:
@@ -405,7 +456,7 @@ def create_build(project_id: str) -> dict:
         except OSError as exc:
             snapshot_path.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail="Could not create an immutable build snapshot.") from exc
-        except sqlite3.Error as exc:
+        except (DatabaseError, sqlite3.Error) as exc:
             snapshot_path.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail="Could not save the queued build.") from exc
     return {
@@ -417,11 +468,18 @@ def create_build(project_id: str) -> dict:
 
 
 @app.get("/api/v1/builds/{build_id}")
-def get_build(build_id: str) -> dict:
+def get_build(build_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     with connect() as connection:
-        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        build = connection.execute(
+            """
+            SELECT b.* FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ?
+            """,
+            (build_id, owner_id),
+        ).fetchone()
         if build is None:
             raise HTTPException(status_code=404, detail="Build not found.")
         stages = connection.execute(
@@ -435,13 +493,18 @@ def get_build(build_id: str) -> dict:
 
 
 @app.post("/api/v1/projects/{project_id}/ai/summary")
-def create_ai_summary(project_id: str, payload: AIRequest) -> dict:
+def create_ai_summary(
+    project_id: str,
+    payload: AIRequest,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
         project = connection.execute(
-            "SELECT analysis_json FROM projects WHERE id = ?", (project_id,)
+            "SELECT analysis_json FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
         ).fetchone()
         config = connection.execute(
             """
@@ -468,12 +531,23 @@ def create_ai_summary(project_id: str, payload: AIRequest) -> dict:
 
 
 @app.post("/api/v1/builds/{build_id}/ai/diagnosis")
-def create_ai_diagnosis(build_id: str, payload: AIRequest) -> dict:
+def create_ai_diagnosis(
+    build_id: str,
+    payload: AIRequest,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     with connect() as connection:
-        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        build = connection.execute(
+            """
+            SELECT b.* FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ?
+            """,
+            (build_id, owner_id),
+        ).fetchone()
         if build is None:
             raise HTTPException(status_code=404, detail="Build not found.")
         if build["status"] != "failed":
@@ -499,11 +573,18 @@ def create_ai_diagnosis(build_id: str, payload: AIRequest) -> dict:
 
 
 @app.post("/api/v1/builds/{build_id}/cancel")
-def cancel_build(build_id: str) -> dict:
+def cancel_build(build_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     with connect() as connection:
-        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        build = connection.execute(
+            """
+            SELECT b.* FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ?
+            """,
+            (build_id, owner_id),
+        ).fetchone()
         if build is None:
             raise HTTPException(status_code=404, detail="Build not found.")
         if build["status"] == "queued":
@@ -521,7 +602,11 @@ def cancel_build(build_id: str) -> dict:
 
 
 @app.post("/api/v1/builds/{build_id}/deployments", status_code=202)
-def create_deployment(build_id: str, payload: CreateDeployment) -> dict:
+def create_deployment(
+    build_id: str,
+    payload: CreateDeployment,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
     _initialize()
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
@@ -531,9 +616,14 @@ def create_deployment(build_id: str, payload: CreateDeployment) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.begin_write()
         build = connection.execute(
-            "SELECT status, artifact_path FROM builds WHERE id = ?", (build_id,)
+            """
+            SELECT b.status, b.artifact_path FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ? FOR UPDATE OF b
+            """,
+            (build_id, owner_id),
         ).fetchone()
         if build is None:
             raise HTTPException(status_code=404, detail="Build not found.")
@@ -572,12 +662,17 @@ def create_deployment(build_id: str, payload: CreateDeployment) -> dict:
 
 
 @app.get("/api/v1/builds/{build_id}/artifacts")
-def download_artifact(build_id: str) -> FileResponse:
+def download_artifact(build_id: str, owner_id: str = Depends(current_owner_id)) -> FileResponse:
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     with connect() as connection:
         build = connection.execute(
-            "SELECT artifact_path, status FROM builds WHERE id = ?", (build_id,)
+            """
+            SELECT b.artifact_path, b.status FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ?
+            """,
+            (build_id, owner_id),
         ).fetchone()
     if build is None:
         raise HTTPException(status_code=404, detail="Build not found.")

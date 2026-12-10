@@ -57,18 +57,24 @@ class CreateDeploymentTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_only_successful_builds_can_be_enqueued_and_duplicate_jobs_are_blocked(self) -> None:
-        deployment = main.create_deployment(BUILD_ID, main.CreateDeployment(project_name="my-test-site"))
+        deployment = main.create_deployment(
+            BUILD_ID, main.CreateDeployment(project_name="my-test-site"), storage.LOCAL_OWNER_ID
+        )
         self.assertEqual(deployment["status"], "queued")
         self.assertEqual(deployment["branch"], "deployai-preview")
 
         with self.assertRaises(HTTPException) as raised:
-            main.create_deployment(BUILD_ID, main.CreateDeployment(project_name="my-test-site"))
+            main.create_deployment(
+                BUILD_ID, main.CreateDeployment(project_name="my-test-site"), storage.LOCAL_OWNER_ID
+            )
         self.assertEqual(raised.exception.status_code, 409)
 
         with storage.connect() as connection:
             connection.execute("UPDATE builds SET status = 'failed' WHERE id = ?", (BUILD_ID,))
         with self.assertRaises(HTTPException) as raised:
-            main.create_deployment(BUILD_ID, main.CreateDeployment(project_name="other-site"))
+            main.create_deployment(
+                BUILD_ID, main.CreateDeployment(project_name="other-site"), storage.LOCAL_OWNER_ID
+            )
         self.assertEqual(raised.exception.status_code, 409)
 
     def test_rejects_missing_cloudflare_configuration_and_invalid_project_names(self) -> None:
@@ -78,11 +84,15 @@ class CreateDeploymentTests(unittest.TestCase):
             return_value={"configured": False, "message": "Cloudflare is not configured."},
         ):
             with self.assertRaises(HTTPException) as raised:
-                main.create_deployment(BUILD_ID, main.CreateDeployment(project_name="my-test-site"))
+                main.create_deployment(
+                    BUILD_ID, main.CreateDeployment(project_name="my-test-site"), storage.LOCAL_OWNER_ID
+                )
         self.assertEqual(raised.exception.status_code, 503)
 
         with self.assertRaises(HTTPException) as raised:
-            main.create_deployment(BUILD_ID, main.CreateDeployment(project_name="Invalid Name"))
+            main.create_deployment(
+                BUILD_ID, main.CreateDeployment(project_name="Invalid Name"), storage.LOCAL_OWNER_ID
+            )
         self.assertEqual(raised.exception.status_code, 422)
 
 
