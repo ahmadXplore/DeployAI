@@ -48,9 +48,12 @@ class BuildFilesTests(unittest.TestCase):
                 self.assertEqual(artifact.namelist(), ["index.html"])
 
     def test_redacts_credentials_and_limits_log_size(self) -> None:
-        redacted = sanitize_log("Authorization: Bearer abc123\nAPI_KEY=top-secret")
+        redacted = sanitize_log(
+            "Authorization: Bearer abc123\nAPI_KEY=top-secret\ngsk_123456789012345678901234"
+        )
         self.assertNotIn("abc123", redacted)
         self.assertNotIn("top-secret", redacted)
+        self.assertNotIn("gsk_123456789012345678901234", redacted)
         self.assertIn("[REDACTED]", redacted)
         limited = sanitize_log("x" * (512 * 1024 + 20))
         self.assertLessEqual(len(limited.encode()), 512 * 1024 + 40)

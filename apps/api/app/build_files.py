@@ -18,6 +18,7 @@ MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 SECRET_PATTERNS = (
     (re.compile(r"(?i)(authorization:\s*bearer\s+)[^\s]+"), r"\1[REDACTED]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9_-]{20,}\b"), "[REDACTED_GROQ_API_KEY]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (
         re.compile(r"(?i)\b(password|secret|token|api[_-]?key)\s*[=:]\s*(['\"]?)[^\s,'\";]+"),

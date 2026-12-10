@@ -54,6 +54,9 @@ type Build = {
   deployments: Deployment[];
 };
 
+type AIProvider = "ollama" | "groq";
+type AIStatus = Record<AIProvider, { configured: boolean; model: string }>;
+
 type Project = {
   id: string;
   name: string;
@@ -80,6 +83,14 @@ export default function Home() {
   const [apiConnected, setApiConnected] = useState(false);
   const [workerStatus, setWorkerStatus] = useState({ state: "offline", message: "Start the build worker." });
   const [cloudflareStatus, setCloudflareStatus] = useState({ configured: false, message: "Cloudflare is not configured." });
+  const [aiStatus, setAIStatus] = useState<AIStatus>({
+    ollama: { configured: true, model: "llama3.2" },
+    groq: { configured: false, model: "llama-3.3-70b-versatile" },
+  });
+  const [aiProvider, setAIProvider] = useState<AIProvider>("ollama");
+  const [aiBusy, setAIBusy] = useState<string | null>(null);
+  const [aiResults, setAIResults] = useState<Record<string, string>>({});
+  const [aiErrors, setAIErrors] = useState<Record<string, string>>({});
   const [buildingProject, setBuildingProject] = useState<string | null>(null);
   const [deployingBuild, setDeployingBuild] = useState<string | null>(null);
 
@@ -94,6 +105,10 @@ export default function Home() {
         const health = await healthResponse.json();
         setWorkerStatus(health.worker ?? { state: "offline", message: "Worker status is unavailable." });
         setCloudflareStatus(health.cloudflare ?? { configured: false, message: "Cloudflare status is unavailable." });
+        setAIStatus(health.ai ?? {
+          ollama: { configured: true, model: "llama3.2" },
+          groq: { configured: false, model: "llama-3.3-70b-versatile" },
+        });
       }
       setError("");
     } catch (reason) {
@@ -202,6 +217,28 @@ export default function Home() {
     }
   }
 
+  async function requestAI(key: string, path: string, resultField: "summary" | "diagnosis") {
+    setAIBusy(key);
+    setAIErrors((previous) => ({ ...previous, [key]: "" }));
+    try {
+      const response = await fetch(`${API_URL}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: aiProvider }),
+      });
+      if (!response.ok) throw new Error(await responseMessage(response));
+      const payload = await response.json();
+      setAIResults((previous) => ({ ...previous, [key]: payload[resultField] }));
+    } catch (reason) {
+      setAIErrors((previous) => ({
+        ...previous,
+        [key]: reason instanceof Error ? reason.message : "The AI request failed.",
+      }));
+    } finally {
+      setAIBusy(null);
+    }
+  }
+
   return (
     <main className="shell">
       <aside className="sidebar">
@@ -238,7 +275,7 @@ export default function Home() {
               <h1>Projects</h1>
               <p className="subtitle">Bring your code. We’ll map the path to production.</p>
             </div>
-            <div className="phase-pill"><span>PHASE 4</span> Cloudflare Pages previews</div>
+            <div className="phase-pill"><span>PHASE 5</span> AI assistance</div>
           </div>
 
           <section className="intro-card">
@@ -257,6 +294,16 @@ export default function Home() {
 
           {error && <div className="error-banner" role="alert">{error}</div>}
           {!cloudflareStatus.configured && <div className="deployment-notice" title={cloudflareStatus.message}>{cloudflareStatus.message}</div>}
+          <div className="ai-toolbar">
+            <label htmlFor="ai-provider">AI provider</label>
+            <select id="ai-provider" value={aiProvider} onChange={(event) => setAIProvider(event.target.value as AIProvider)}>
+              <option value="ollama">Ollama · local</option>
+              <option value="groq" disabled={!aiStatus.groq.configured}>Groq · hosted{aiStatus.groq.configured ? "" : " (add API key)"}</option>
+            </select>
+            <span>{aiProvider === "groq"
+              ? "Groq receives framework/build metadata and classified error categories, not source code or raw logs."
+              : "Ollama runs locally; sanitized build logs stay on this computer."}</span>
+          </div>
 
           <div className="project-grid">
             <form className="new-project-card" onSubmit={createProject}>
@@ -294,6 +341,17 @@ export default function Home() {
                   </div>
                   {project.analysis.warnings.length > 0 && <div className="warning-note">ⓘ {project.analysis.warnings[0]}</div>}
                 </div>}
+                {project.analysis && <div className="ai-actions">
+                  <button
+                    className="secondary-button"
+                    disabled={aiBusy !== null || !aiStatus[aiProvider].configured}
+                    onClick={() => void requestAI(`project-${project.id}`, `/api/v1/projects/${project.id}/ai/summary`, "summary")}
+                  >
+                    {aiBusy === `project-${project.id}` ? "Thinking…" : "AI project summary"}
+                  </button>
+                  {aiResults[`project-${project.id}`] && <div className="ai-result">{aiResults[`project-${project.id}`]}</div>}
+                  {aiErrors[`project-${project.id}`] && <div className="ai-error" role="alert">{aiErrors[`project-${project.id}`]}</div>}
+                </div>}
                 {project.analysis?.supported && project.build_config && <BuildSettings
                   key={`${project.id}-${project.build_config.updated_at ?? ""}`}
                   project={project}
@@ -311,6 +369,17 @@ export default function Home() {
                       {build.artifact_available && build.artifact_url && <a className="text-button" href={`${API_URL}${build.artifact_url}`}>Download artifact</a>}
                     </div>
                     {build.error && <div className="build-error">{build.error}</div>}
+                    {build.status === "failed" && <div className="ai-actions">
+                      <button
+                        className="secondary-button"
+                        disabled={aiBusy !== null || !aiStatus[aiProvider].configured}
+                        onClick={() => void requestAI(`build-${build.id}`, `/api/v1/builds/${build.id}/ai/diagnosis`, "diagnosis")}
+                      >
+                        {aiBusy === `build-${build.id}` ? "Analyzing…" : "AI failure diagnosis"}
+                      </button>
+                      {aiResults[`build-${build.id}`] && <div className="ai-result">{aiResults[`build-${build.id}`]}</div>}
+                      {aiErrors[`build-${build.id}`] && <div className="ai-error" role="alert">{aiErrors[`build-${build.id}`]}</div>}
+                    </div>}
                     {build.status === "succeeded" && build.artifact_available && cloudflareStatus.configured && <CloudflareDeployForm
                       buildId={build.id}
                       busy={deployingBuild === build.id}
@@ -354,7 +423,7 @@ export default function Home() {
 
           {projects.length === 0 && !error && <div className="empty-note">Your projects will appear here after you create one.</div>}
 
-          <footer className="safety-note"><span>♢</span><p><strong>Local-only builds and deployments.</strong> Build scripts run in disposable Docker containers with resource limits and no host credentials. Cloudflare credentials stay in the local API and worker environment. Builds and deployments require outbound network access. This unauthenticated MVP is not designed for public or multi-user use.</p></footer>
+          <footer className="safety-note"><span>♢</span><p><strong>Local-only builds and deployments.</strong> Build scripts run in disposable Docker containers with resource limits and no host credentials. Cloudflare and Groq credentials stay in the local API environment and are never sent to the browser or build container. Builds and deployments require outbound network access. This unauthenticated MVP is not designed for public or multi-user use.</p></footer>
         </div>
       </section>
     </main>

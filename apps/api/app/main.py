@@ -5,12 +5,20 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from .ai_assistant import (
+    AIRequestError,
+    AIUnavailableError,
+    diagnose_build,
+    provider_status,
+    summarize_project,
+)
 from .analyzer import ArchiveValidationError, MAX_ARCHIVE_BYTES, analyze_zip
 from .build_config import default_config, validate_config
 from .cloudflare import PREVIEW_BRANCH, DeploymentFailure, cloudflare_status, validate_project_name
@@ -42,6 +50,10 @@ class CreateDeployment(BaseModel):
     project_name: str = Field(min_length=1, max_length=58)
 
 
+class AIRequest(BaseModel):
+    provider: Literal["ollama", "groq"]
+
+
 def _initialize() -> None:
     initialize()
 
@@ -65,6 +77,7 @@ def health() -> dict:
             "status": "ok",
             "worker": {"state": "offline", "message": "Start the build worker."},
             "cloudflare": cloudflare_status(),
+            "ai": provider_status(),
         }
     try:
         seen = datetime.fromisoformat(worker["last_seen"])
@@ -75,17 +88,20 @@ def health() -> dict:
                 "status": "ok",
                 "worker": {"state": "offline", "message": "Build worker heartbeat expired."},
                 "cloudflare": cloudflare_status(),
+                "ai": provider_status(),
             }
     except ValueError:
         return {
             "status": "ok",
             "worker": {"state": "offline", "message": "Invalid worker heartbeat."},
             "cloudflare": cloudflare_status(),
+            "ai": provider_status(),
         }
     return {
         "status": "ok",
         "worker": {"state": worker["state"], "message": worker["message"]},
         "cloudflare": cloudflare_status(),
+        "ai": provider_status(),
     }
 
 
@@ -324,6 +340,70 @@ def get_build(build_id: str) -> dict:
             (build_id,),
         ).fetchall()
     return _serialize_build(build, stages, deployments)
+
+
+@app.post("/api/v1/projects/{project_id}/ai/summary")
+def create_ai_summary(project_id: str, payload: AIRequest) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT analysis_json FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        config = connection.execute(
+            """
+            SELECT install_command, build_script, test_script, output_directory
+            FROM build_configs WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if not project["analysis_json"]:
+        raise HTTPException(status_code=409, detail="Upload and analyze a project ZIP first.")
+    try:
+        summary = summarize_project(
+            json.loads(project["analysis_json"]),
+            dict(config) if config else None,
+            payload.provider,
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AIRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"provider": payload.provider, "summary": summary}
+
+
+@app.post("/api/v1/builds/{build_id}/ai/diagnosis")
+def create_ai_diagnosis(build_id: str, payload: AIRequest) -> dict:
+    _initialize()
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    with connect() as connection:
+        build = connection.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+        if build is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        if build["status"] != "failed":
+            raise HTTPException(status_code=409, detail="AI diagnosis is available for failed builds only.")
+        stages = connection.execute(
+            "SELECT * FROM build_stages WHERE build_id = ? ORDER BY id", (build_id,)
+        ).fetchall()
+    if not build["analysis_json"] or not build["config_json"]:
+        raise HTTPException(status_code=409, detail="This build is missing its analysis or configuration snapshot.")
+    try:
+        diagnosis = diagnose_build(
+            json.loads(build["analysis_json"]),
+            json.loads(build["config_json"]),
+            dict(build),
+            [dict(stage) for stage in stages],
+            payload.provider,
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AIRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"provider": payload.provider, "diagnosis": diagnosis}
 
 
 @app.post("/api/v1/builds/{build_id}/cancel")

@@ -1,6 +1,6 @@
 # DeployAI
 
-DeployAI is an AI-assisted CI/CD platform. This repository implements its local project-analysis, isolated-build, and Cloudflare Pages preview-deployment milestones.
+DeployAI is an AI-assisted CI/CD platform. This repository implements local project analysis, AI summaries and build diagnosis, isolated builds, and optional Cloudflare Pages preview deployment.
 
 ## Current milestone
 
@@ -12,6 +12,7 @@ DeployAI is an AI-assisted CI/CD platform. This repository implements its local 
 - Build Node.js projects in disposable Docker containers with a non-root user, read-only container root, no Docker socket or host credential mounts, and CPU, memory, process, and time limits.
 - Validate and download a bounded ZIP of build output. Environment files, dependency directories, and unsafe paths are excluded or rejected.
 - Static HTML projects do not execute code and can produce an artifact without Docker.
+- Generate project summaries and failed-build suggestions with local Ollama or hosted Groq. AI suggestions are advisory and never modify source code or run commands.
 - Deploy successful build artifacts to an existing Cloudflare Pages project as a preview on the `deployai-preview` branch.
 
 **Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Only build projects you trust, keep the app bound to localhost, run one worker, and do not expose this unauthenticated MVP to other users or the public internet. Deployments upload the validated artifact to Cloudflare and create a public preview URL.
@@ -22,7 +23,7 @@ Requirements: Python 3.10+, Node.js 20.9+, npm, and Docker Desktop with its engi
 
 Open **three PowerShell terminals** from the repository root.
 
-The API and worker load local settings from the repository-root `.env` file. If it is missing, copy `.env.example` to `.env`. The real `.env` is ignored by Git; fill in its Cloudflare placeholders only if you want to deploy previews. The dashboard uses `http://127.0.0.1:8000` by default, so no frontend environment setting is required for this setup.
+The API and worker load local settings from the repository-root `.env` file. If it is missing, copy `.env.example` to `.env`. The real `.env` is ignored by Git; use it for optional AI and Cloudflare settings. The dashboard uses `http://127.0.0.1:8000` by default, so no frontend environment setting is required for this setup.
 
 Terminal 1 — API:
 
@@ -68,6 +69,24 @@ Set `DEPLOYAI_DATA_DIR` in `.env` if you want to change the database, uploaded Z
 4. Restart the API and worker after editing `.env`. The dashboard should report that Cloudflare Pages previews are ready.
 5. After a successful build, enter the name of an **existing** Pages project and choose **Deploy preview**. DeployAI uses the `deployai-preview` branch, records the status and sanitized log locally, and displays the returned preview URL. It does not create Pages projects or deploy to the production branch.
 
+## Configure AI assistance
+
+Choose **Ollama** in the dashboard to use a model on your computer. Install Ollama, then run:
+
+```powershell
+ollama pull llama3.2
+```
+
+The API connects to Ollama at `127.0.0.1:11434`. To use another installed model, change `DEPLOYAI_OLLAMA_MODEL` in the root `.env`.
+
+To use hosted Groq instead, create an API key in the [Groq console](https://console.groq.com/keys), add it to the root `.env` without quotes, and restart the API:
+
+```env
+DEPLOYAI_GROQ_API_KEY=your_groq_api_key
+```
+
+The default Groq model is `llama-3.3-70b-versatile`; set `DEPLOYAI_GROQ_MODEL` if you want a different supported model. AI requests start only when you click a summary or diagnosis button. Groq receives framework/build metadata and classified error categories, **not uploaded source code or raw build logs**. Ollama receives sanitized build logs locally. Responses are suggestions only; DeployAI does not apply changes or execute AI-generated commands. Hosted usage may be subject to Groq account limits or charges.
+
 ## Try a build
 
 1. In the dashboard, create a project and upload a ZIP containing a supported static HTML, React + Vite, or statically exported Next.js project.
@@ -94,6 +113,6 @@ npm audit
 ## Remaining roadmap
 
 1. Authentication, project ownership, and authorization.
-2. AI diagnosis, GitHub integration, custom domains, and backend providers.
+2. Custom domains, GitHub integration, and backend providers.
 
 Do not enable public multi-user builds before adding authentication and stronger worker isolation, resource/egress controls, abuse limits, and a security review.
