@@ -22,6 +22,7 @@ from .ai_assistant import (
 from .analyzer import ArchiveValidationError, MAX_ARCHIVE_BYTES, analyze_zip
 from .build_config import default_config, validate_config
 from .cloudflare import PREVIEW_BRANCH, DeploymentFailure, cloudflare_status, validate_project_name
+from .github_import import GitHubImportError, download_public_repository
 from .storage import ARTIFACTS_DIR, BUILD_SOURCES_DIR, UPLOADS_DIR, connect, initialize, utc_now
 
 
@@ -37,6 +38,12 @@ app.add_middleware(
 
 class CreateProject(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+
+
+class ImportGitHubProject(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    repository_url: str = Field(min_length=1, max_length=300)
+    branch: str | None = Field(default=None, max_length=200)
 
 
 class UpdateBuildConfig(BaseModel):
@@ -139,6 +146,78 @@ def create_project(payload: CreateProject) -> dict:
     }
 
 
+def _store_project_source(
+    project_id: str,
+    data: bytes,
+    analysis: dict,
+    filename: str,
+    *,
+    project_name: str | None = None,
+    created_at: str | None = None,
+) -> tuple[str, dict]:
+    safe_filename = Path(filename.replace("\\", "/")).name[:120] or "project.zip"
+    destination = UPLOADS_DIR / f"{project_id}-{uuid.uuid4()}.zip"
+    temporary = UPLOADS_DIR / f"{project_id}.{uuid.uuid4().hex}.tmp"
+    config = default_config(analysis)
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(destination)
+        with connect() as connection:
+            if project_name is None:
+                updated = connection.execute(
+                    """
+                    UPDATE projects
+                    SET source_filename = ?, source_path = ?, analysis_json = ?
+                    WHERE id = ?
+                    """,
+                    (safe_filename, str(destination), json.dumps(analysis), project_id),
+                )
+                if updated.rowcount != 1:
+                    raise sqlite3.IntegrityError("Project not found.")
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO projects
+                        (id, name, created_at, source_filename, source_path, analysis_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id,
+                        project_name,
+                        created_at or utc_now(),
+                        safe_filename,
+                        str(destination),
+                        json.dumps(analysis),
+                    ),
+                )
+            connection.execute(
+                """
+                INSERT INTO build_configs
+                    (project_id, install_command, build_script, test_script, output_directory, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    install_command = excluded.install_command,
+                    build_script = excluded.build_script,
+                    test_script = excluded.test_script,
+                    output_directory = excluded.output_directory,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    project_id,
+                    config["install_command"],
+                    config["build_script"],
+                    config["test_script"],
+                    config["output_directory"],
+                    utc_now(),
+                ),
+            )
+    except (OSError, sqlite3.Error):
+        temporary.unlink(missing_ok=True)
+        destination.unlink(missing_ok=True)
+        raise
+    return safe_filename, config
+
+
 @app.put("/api/v1/projects/{project_id}/source")
 async def upload_source(project_id: str, request: Request, filename: str = "project.zip") -> dict:
     _initialize()
@@ -167,45 +246,58 @@ async def upload_source(project_id: str, request: Request, filename: str = "proj
     except ArchiveValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    safe_filename = Path(filename.replace("\\", "/")).name[:120] or "project.zip"
-    destination = UPLOADS_DIR / f"{project_id}-{uuid.uuid4()}.zip"
-    temporary = UPLOADS_DIR / f"{project_id}.{uuid.uuid4().hex}.tmp"
-    temporary.write_bytes(data)
-    temporary.replace(destination)
-    config = default_config(analysis)
-    with connect() as connection:
-        connection.execute(
-            """
-            UPDATE projects SET source_filename = ?, source_path = ?, analysis_json = ? WHERE id = ?
-            """,
-            (safe_filename, str(destination), json.dumps(analysis), project_id),
-        )
-        connection.execute(
-            """
-            INSERT INTO build_configs
-                (project_id, install_command, build_script, test_script, output_directory, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(project_id) DO UPDATE SET
-                install_command = excluded.install_command,
-                build_script = excluded.build_script,
-                test_script = excluded.test_script,
-                output_directory = excluded.output_directory,
-                updated_at = excluded.updated_at
-            """,
-            (
-                project_id,
-                config["install_command"],
-                config["build_script"],
-                config["test_script"],
-                config["output_directory"],
-                utc_now(),
-            ),
-        )
+    try:
+        safe_filename, config = _store_project_source(project_id, bytes(data), analysis, filename)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Could not store the uploaded project ZIP.") from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="Could not save the project analysis.") from exc
     return {
         "project_id": project_id,
         "source_filename": safe_filename,
         "analysis": analysis,
         "build_config": config,
+    }
+
+
+@app.post("/api/v1/projects/github", status_code=201)
+def import_github_project(payload: ImportGitHubProject) -> dict:
+    _initialize()
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Project name cannot be blank.")
+    try:
+        repository = download_public_repository(payload.repository_url, payload.branch)
+    except GitHubImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    try:
+        analysis = analyze_zip(repository.data)
+    except ArchiveValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    project_id = str(uuid.uuid4())
+    created_at = utc_now()
+    try:
+        source_filename, config = _store_project_source(
+            project_id,
+            repository.data,
+            analysis,
+            repository.filename,
+            project_name=name,
+            created_at=created_at,
+        )
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Could not store the GitHub repository archive.") from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="Could not save the imported GitHub project.") from exc
+    return {
+        "id": project_id,
+        "name": name,
+        "created_at": created_at,
+        "source_filename": source_filename,
+        "analysis": analysis,
+        "build_config": config,
+        "builds": [],
     }
 
 

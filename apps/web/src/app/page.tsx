@@ -78,6 +78,8 @@ export default function Home() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [name, setName] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [githubRepository, setGitHubRepository] = useState("");
+  const [githubBranch, setGitHubBranch] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [apiConnected, setApiConnected] = useState(false);
@@ -139,22 +141,43 @@ export default function Home() {
     setBusy(true);
     setError("");
     try {
-      const createResponse = await fetch(`${API_URL}/api/v1/projects`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
-      if (!createResponse.ok) throw new Error(await responseMessage(createResponse));
-      const project: Project = await createResponse.json();
-      if (file) {
-        const uploadResponse = await fetch(
-          `${API_URL}/api/v1/projects/${project.id}/source?filename=${encodeURIComponent(file.name)}`,
-          { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
-        );
-        if (!uploadResponse.ok) throw new Error(await responseMessage(uploadResponse));
+      if (file && githubRepository.trim()) {
+        throw new Error("Choose either a ZIP file or a GitHub repository, not both.");
+      }
+      if (githubBranch.trim() && !githubRepository.trim()) {
+        throw new Error("Enter a GitHub repository URL before specifying a branch.");
+      }
+      if (githubRepository.trim()) {
+        const importResponse = await fetch(`${API_URL}/api/v1/projects/github`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            repository_url: githubRepository.trim(),
+            branch: githubBranch.trim() || null,
+          }),
+        });
+        if (!importResponse.ok) throw new Error(await responseMessage(importResponse));
+      } else {
+        const createResponse = await fetch(`${API_URL}/api/v1/projects`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        if (!createResponse.ok) throw new Error(await responseMessage(createResponse));
+        const project: Project = await createResponse.json();
+        if (file) {
+          const uploadResponse = await fetch(
+            `${API_URL}/api/v1/projects/${project.id}/source?filename=${encodeURIComponent(file.name)}`,
+            { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
+          );
+          if (!uploadResponse.ok) throw new Error(await responseMessage(uploadResponse));
+        }
       }
       setName("");
       setFile(null);
+      setGitHubRepository("");
+      setGitHubBranch("");
       const input = document.getElementById("project-zip") as HTMLInputElement | null;
       if (input) input.value = "";
       await refreshProjects();
@@ -275,7 +298,7 @@ export default function Home() {
               <h1>Projects</h1>
               <p className="subtitle">Bring your code. We’ll map the path to production.</p>
             </div>
-            <div className="phase-pill"><span>PHASE 5</span> AI assistance</div>
+            <div className="phase-pill"><span>PHASE 6</span> GitHub import</div>
           </div>
 
           <section className="intro-card">
@@ -309,14 +332,31 @@ export default function Home() {
             <form className="new-project-card" onSubmit={createProject}>
               <div className="new-card-icon">＋</div>
               <h3>Create a project</h3>
-              <p>Name your project and add a ZIP to analyze it now.</p>
+              <p>Name a project, then upload a ZIP or import a public GitHub repository.</p>
               <label htmlFor="project-name">Project name</label>
               <input id="project-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. My portfolio" maxLength={80} required />
               <label htmlFor="project-zip">Source ZIP <span className="optional">OPTIONAL</span></label>
               <input id="project-zip" type="file" accept=".zip,application/zip" onChange={chooseFile} />
               {file && <div className="file-selected">↳ {file.name}</div>}
-              <button className="primary-button" disabled={busy}>{busy ? "Creating…" : file ? "Create & analyze" : "Create project"} <span>→</span></button>
-              <div className="upload-hint">ZIP only · Max 20 MB · Build workspace is isolated</div>
+              <label htmlFor="github-repository">Public GitHub repository <span className="optional">OPTIONAL</span></label>
+              <input
+                id="github-repository"
+                type="url"
+                value={githubRepository}
+                onChange={(event) => setGitHubRepository(event.target.value)}
+                placeholder="https://github.com/owner/repository"
+                maxLength={300}
+              />
+              <label htmlFor="github-branch">Branch <span className="optional">OPTIONAL · DEFAULT BRANCH IF BLANK</span></label>
+              <input
+                id="github-branch"
+                value={githubBranch}
+                onChange={(event) => setGitHubBranch(event.target.value)}
+                placeholder="main"
+                maxLength={200}
+              />
+              <button className="primary-button" disabled={busy}>{busy ? "Creating…" : githubRepository.trim() ? "Import & analyze" : file ? "Create & analyze" : "Create project"} <span>→</span></button>
+              <div className="upload-hint">Choose one source · Public repositories only · Max archive 20 MB · Build starts only when you click Build</div>
             </form>
 
             {projects.map((project) => (

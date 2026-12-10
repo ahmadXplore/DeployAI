@@ -5,6 +5,7 @@ DeployAI is an AI-assisted CI/CD platform. This repository implements local proj
 ## Current milestone
 
 - Create projects and upload ZIP files through the dashboard.
+- Import source archives from public GitHub repositories and an optional branch; imported code is analyzed but never built automatically.
 - Validate ZIP paths, file counts, compressed/uncompressed sizes, and compression ratios before storing them.
 - Detect static HTML, React + Vite, and Next.js projects configured for static export.
 - Review the detected install/build plan and optionally select a test script.
@@ -87,9 +88,13 @@ DEPLOYAI_GROQ_API_KEY=your_groq_api_key
 
 The default Groq model is `llama-3.3-70b-versatile`; set `DEPLOYAI_GROQ_MODEL` if you want a different supported model. AI requests start only when you click a summary or diagnosis button. Groq receives framework/build metadata and classified error categories, **not uploaded source code or raw build logs**. Ollama receives sanitized build logs locally. Responses are suggestions only; DeployAI does not apply changes or execute AI-generated commands. Hosted usage may be subject to Groq account limits or charges.
 
+## Import a public GitHub repository
+
+When creating a project, enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the repository's default branch, or enter a branch name. GitHub imports are restricted to `github.com` repository URLs and public repositories; private-repository OAuth and webhooks are not included. The archive is limited to 20 MB and undergoes the same ZIP validation and analysis as an uploaded file. Importing does not start a build.
+
 ## Try a build
 
-1. In the dashboard, create a project and upload a ZIP containing a supported static HTML, React + Vite, or statically exported Next.js project.
+1. In the dashboard, create a project from a ZIP or public GitHub repository containing a supported static HTML, React + Vite, or statically exported Next.js project.
 2. Review and save the install command, build script, optional test script, and output directory.
 3. Start Docker Desktop and the API, worker, and web app.
 4. Choose **Build project**. Follow the queued/running stages and inspect logs or errors.
@@ -113,6 +118,6 @@ npm audit
 ## Remaining roadmap
 
 1. Authentication, project ownership, and authorization.
-2. Custom domains, GitHub integration, and backend providers.
+2. Private-repository OAuth, GitHub webhooks, custom domains, and backend providers.
 
 Do not enable public multi-user builds before adding authentication and stronger worker isolation, resource/egress controls, abuse limits, and a security review.
