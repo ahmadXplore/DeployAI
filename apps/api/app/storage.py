@@ -16,6 +16,7 @@ def _load_local_environment(dotenv_path: Path) -> None:
     load_dotenv(dotenv_path, override=False)
 
 
+_load_local_environment(REPOSITORY_ROOT / ".env.local")
 _load_local_environment(REPOSITORY_ROOT / ".env")
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()

@@ -6,4 +6,5 @@ apps/api/data/
 .env
 .env.*
 !.env.example
+.neon
 .venv/

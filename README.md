@@ -60,7 +60,7 @@ Set `DEPLOYAI_DATA_DIR` in `.env` if you want to change the database, uploaded Z
 The app supports optional Neon Managed Auth with Postgres-backed project ownership. This repository does not provision a Neon project or migrate existing SQLite projects.
 
 1. Create a Neon project in an AWS region and enable Managed Auth for its branch. Keep `DATABASE_URL` pooled where available. Managed Auth cannot be enabled on projects using IP Allow or Private Networking.
-2. Set these values in the repository-root `.env`:
+2. Neon variables are kept separately in the ignored repository-root `.env.local`, so existing `.env` settings are preserved. The API and Next.js app load `.env.local` before `.env`. The expected values are:
 
    ```env
    DATABASE_URL=postgresql://...
@@ -72,7 +72,7 @@ The app supports optional Neon Managed Auth with Postgres-backed project ownersh
    DEPLOYAI_WEB_ORIGINS=http://localhost:3000,https://your-app.example
    ```
 
-   `NEON_AUTH_JWKS_URL` can be left blank to use the standard JWKS endpoint derived from `NEON_AUTH_BASE_URL`. Set `NEXT_PUBLIC_API_URL` to the public API origin when the web app and API are hosted separately; leave it blank for the local default. Generate a unique cookie secret and keep all credentials out of Git and chat. The Next.js app reads this root `.env` during startup/build; the API reads it on startup.
+   `NEON_AUTH_JWKS_URL` can be left blank to use the standard JWKS endpoint derived from `NEON_AUTH_BASE_URL`. Set `NEXT_PUBLIC_API_URL` to the public API origin when the web app and API are hosted separately; leave it blank for the local default. Generate a unique cookie secret and keep all credentials out of Git and chat. The Neon CLI can write the Neon-managed values to `.env.local`; the cookie secret is generated locally.
 3. Restart the API and web app. Create an account at `/auth`; signed-in requests carry a Neon JWT to the API, which verifies the signature, issuer, audience, and expiry before applying owner-scoped access. Local SQLite data is not copied into Postgres.
 
 This is an authentication and ownership foundation, not a public hosting launch. Uploaded sources, build workspaces, and artifacts still use local disk and need durable shared storage for multi-host deployment. Builds still execute user-controlled scripts in Docker with unrestricted outbound network access and a shared host kernel. Stronger isolation, abuse controls, durable storage, deployment credential design, and a security review are required before accepting public users or builds.
