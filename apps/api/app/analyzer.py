@@ -104,20 +104,15 @@ def _validate_archive(data: bytes) -> tuple[zipfile.ZipFile, dict[str, zipfile.Z
 def analyze_zip(data: bytes) -> dict:
     archive, files = _validate_archive(data)
     try:
-        source_directory = None
         actual_files = {name: entry for name, entry in files.items() if not entry.is_dir()}
-        has_root_files = any("/" not in name for name in actual_files)
-        top_level_directories = {name.split("/", 1)[0] for name in actual_files if "/" in name}
-        if not has_root_files and len(top_level_directories) == 1:
-            candidate_directory = next(iter(top_level_directories))
-            candidate_files = {
-                name[len(candidate_directory) + 1 :]: entry
+        source_directory = _find_project_root(actual_files)
+        if source_directory:
+            prefix = f"{source_directory}/"
+            files = {
+                name[len(prefix) :]: entry
                 for name, entry in actual_files.items()
-                if name.startswith(candidate_directory + "/")
+                if name.startswith(prefix)
             }
-            if "package.json" in candidate_files or "index.html" in candidate_files:
-                source_directory = candidate_directory
-                files = candidate_files
 
         root_files = {PurePosixPath(name).name: entry for name, entry in files.items() if "/" not in name}
         package_entry = root_files.get("package.json")
@@ -139,6 +134,28 @@ def analyze_zip(data: bytes) -> dict:
         return result
     finally:
         archive.close()
+
+
+def _find_project_root(files: dict[str, zipfile.ZipInfo]) -> str | None:
+    def is_project_entry(name: str) -> bool:
+        return name == "package.json" or name.casefold().endswith(".html")
+
+    if any("/" not in name and is_project_entry(name) for name in files):
+        return None
+
+    candidates: set[str] = set()
+    for name in files:
+        parts = PurePosixPath(name).parts
+        for index in range(1, len(parts)):
+            prefix = PurePosixPath(*parts[:index]).as_posix()
+            if is_project_entry(parts[index]):
+                candidates.add(prefix)
+
+    if not candidates:
+        return None
+    shallowest_depth = min(candidate.count("/") for candidate in candidates)
+    shallowest = [candidate for candidate in candidates if candidate.count("/") == shallowest_depth]
+    return shallowest[0] if len(shallowest) == 1 else None
 
 
 def _build_plan(files: dict[str, zipfile.ZipInfo], package: dict, archive: zipfile.ZipFile) -> BuildPlan:
@@ -234,8 +251,26 @@ def _build_plan(files: dict[str, zipfile.ZipInfo], package: dict, archive: zipfi
             warnings,
         )
 
-    if "index.html" in root_files:
-        return BuildPlan("static-html", True, None, None, None, ".", 0.98, warnings)
+    html_files = sorted(
+        (name for name in root_files if name.casefold().endswith(".html")),
+        key=str.casefold,
+    )
+    if html_files:
+        if "index.html" not in html_files:
+            warnings.append(
+                f"No index.html was found; the page will be available at /{html_files[0]}. "
+                "Rename it to index.html to use the site's root URL."
+            )
+        return BuildPlan(
+            "static-html",
+            True,
+            None,
+            None,
+            None,
+            ".",
+            0.98 if "index.html" in html_files else 0.9,
+            warnings,
+        )
 
     warnings.append("No supported root entry point was found.")
     return BuildPlan("unsupported-project", False, None, None, None, ".", 0.3, warnings)

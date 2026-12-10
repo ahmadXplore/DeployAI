@@ -7,7 +7,7 @@ DeployAI is an AI-assisted CI/CD platform. This repository implements local proj
 - Create projects and upload ZIP files through the dashboard.
 - Import source archives from public GitHub repositories and an optional branch; imported code is analyzed but never built automatically.
 - Validate ZIP paths, file counts, compressed/uncompressed sizes, and compression ratios before storing them.
-- Detect static HTML, React + Vite, and Next.js projects configured for static export.
+- Detect static HTML (including an alternate `.html` entry filename), React + Vite, and Next.js projects configured for static export.
 - Review the detected install/build plan and optionally select a test script.
 - Queue builds in SQLite; persist attempts, stage statuses, sanitized logs, and outcomes.
 - Build Node.js projects in disposable Docker containers with a non-root user, read-only container root, no Docker socket or host credential mounts, and CPU, memory, process, and time limits.
@@ -90,7 +90,7 @@ The default Groq model is `llama-3.3-70b-versatile`; set `DEPLOYAI_GROQ_MODEL` i
 
 ## Import a public GitHub repository
 
-When creating a project, enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the repository's default branch, or enter a branch name. GitHub imports are restricted to `github.com` repository URLs and public repositories; private-repository OAuth and webhooks are not included. The archive is limited to 20 MB and undergoes the same ZIP validation and analysis as an uploaded file. Importing does not start a build.
+When creating a project, enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the repository's default branch, or enter a branch name. GitHub imports are restricted to `github.com` repository URLs and public repositories; private-repository OAuth and webhooks are not included. The archive is limited to 20 MB and undergoes the same ZIP validation and analysis as an uploaded file. Importing does not start a build. DeployAI recognizes a single `.html` entry in a nested project folder; if it is not named `index.html`, it can be opened at its filename (for example `/Newyear.html`) but will not serve at the domain root.
 
 ## Try a build
 

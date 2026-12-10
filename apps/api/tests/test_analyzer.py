@@ -26,6 +26,29 @@ class AnalyzeZipTests(unittest.TestCase):
         self.assertEqual(result["framework"], "static-html")
         self.assertEqual(result["source_directory"], "portfolio")
 
+    def test_detects_non_index_html_inside_nested_github_archive_folders(self) -> None:
+        result = analyze_zip(
+            make_zip(
+                {
+                    "NewYear-main/README.md": "A simple New Year page.",
+                    "NewYear-main/site/Newyear.html": "<h1>Happy New Year</h1>",
+                    "NewYear-main/site/audio/song.mp3": b"audio",
+                }
+            )
+        )
+        self.assertEqual(result["framework"], "static-html")
+        self.assertTrue(result["supported"])
+        self.assertEqual(result["source_directory"], "NewYear-main/site")
+        self.assertEqual(result["output_directory"], ".")
+        self.assertIn("available at /Newyear.html", result["warnings"][0])
+
+    def test_detects_alternate_html_filename_at_archive_root(self) -> None:
+        result = analyze_zip(make_zip({"Newyear.html": "<h1>Hello</h1>", "audio/song.mp3": b"audio"}))
+        self.assertEqual(result["framework"], "static-html")
+        self.assertTrue(result["supported"])
+        self.assertIsNone(result["source_directory"])
+        self.assertIn("Rename it to index.html", result["warnings"][0])
+
     def test_detects_vite_and_prefers_frozen_npm_install(self) -> None:
         package = json.dumps(
             {

@@ -4,11 +4,11 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from app.analyzer import ArchiveValidationError
+from app.analyzer import ArchiveValidationError, analyze_zip
 from app.build_files import create_artifact, extract_project, sanitize_log
 
 
-def make_zip(files: dict[str, str]) -> bytes:
+def make_zip(files: dict[str, str | bytes]) -> bytes:
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         for name, content in files.items():
@@ -27,6 +27,20 @@ class BuildFilesTests(unittest.TestCase):
             )
             self.assertTrue((destination / "index.html").is_file())
             self.assertFalse((destination / "readme.txt").exists())
+
+    def test_extracts_nested_alternate_html_entry_and_its_audio_assets(self) -> None:
+        archive = make_zip(
+            {
+                "NewYear-main/site/Newyear.html": "<h1>Happy New Year</h1>",
+                "NewYear-main/site/audio/song.mp3": b"audio bytes",
+            }
+        )
+        analysis = analyze_zip(archive)
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "source"
+            extract_project(archive, destination, analysis["source_directory"])
+            self.assertTrue((destination / "Newyear.html").is_file())
+            self.assertEqual((destination / "audio/song.mp3").read_bytes(), b"audio bytes")
 
     def test_rejects_traversal_before_extracting(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
