@@ -79,6 +79,7 @@ def current_owner_id(authorization: str | None = Header(default=None)) -> str:
             algorithms=["EdDSA"],
             issuer=origin,
             audience=origin,
+            leeway=60,
             options={"require": ["exp", "iss", "aud", "sub"]},
         )
     except PyJWKClientConnectionError as exc:

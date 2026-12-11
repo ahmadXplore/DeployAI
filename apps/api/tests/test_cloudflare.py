@@ -76,19 +76,89 @@ class CloudflareDeploymentTests(unittest.TestCase):
                 ),
                 patch.object(cloudflare.shutil, "which", return_value="wrangler"),
                 patch.object(cloudflare, "_wrangler_entrypoint", return_value=["node", "wrangler.js"]),
+                patch.object(
+                    cloudflare,
+                    "_ensure_pages_project",
+                    return_value=("main", "https://my-site.pages.dev"),
+                ) as ensure_project,
                 patch.object(cloudflare.subprocess, "Popen", return_value=fake_process) as run_process,
             ):
                 url, log = cloudflare.deploy_artifact(artifact, "my-site", "12345678-build")
 
         self.assertEqual(url, "https://deployai-preview.my-site.pages.dev")
+        ensure_project.assert_called_once_with("my-site", "a" * 32, token)
         self.assertNotIn(token, log)
         command = run_process.call_args.args[0]
         self.assertIn(cloudflare.PREVIEW_BRANCH, command)
         self.assertIn("my-site", command)
         self.assertNotIn(token, command)
+        self.assertNotIn("--config", command)
         child_environment = run_process.call_args.kwargs["env"]
+        self.assertEqual(child_environment["CLOUDFLARE_ACCOUNT_ID"], "a" * 32)
         self.assertEqual(child_environment["CLOUDFLARE_API_TOKEN"], token)
         self.assertNotIn("DEPLOYAI_CLOUDFLARE_API_TOKEN", child_environment)
+
+    def test_creates_missing_pages_project_and_deploys_to_production_branch(self) -> None:
+        token = "cloudflare-private-token"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = root / "artifact.zip"
+            with zipfile.ZipFile(artifact, "w") as archive:
+                archive.writestr("index.html", "<h1>Live site</h1>")
+            fake_process = FakeProcess(
+                b"Deployment complete https://build-123.my-site.pages.dev",
+                0,
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "DEPLOYAI_CLOUDFLARE_API_TOKEN": token,
+                        "DEPLOYAI_CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+                        "PATH": os.environ.get("PATH", ""),
+                    },
+                    clear=True,
+                ),
+                patch.object(cloudflare.shutil, "which", return_value="wrangler"),
+                patch.object(cloudflare, "_wrangler_entrypoint", return_value=["node", "wrangler.js"]),
+                patch.object(
+                    cloudflare,
+                    "_ensure_pages_project",
+                    return_value=("release", "https://my-site.pages.dev"),
+                ) as get_project,
+                patch.object(cloudflare.subprocess, "Popen", return_value=fake_process) as run_process,
+            ):
+                url, _ = cloudflare.deploy_artifact(
+                    artifact,
+                    "my-site",
+                    "12345678-build",
+                    environment=cloudflare.PRODUCTION_ENVIRONMENT,
+                )
+
+        self.assertEqual(url, "https://my-site.pages.dev")
+        get_project.assert_called_once_with("my-site", "a" * 32, token)
+        command = run_process.call_args.args[0]
+        self.assertIn("--branch", command)
+        self.assertIn("release", command)
+
+    def test_creates_pages_project_on_main_production_branch(self) -> None:
+        with patch.object(
+            cloudflare,
+            "_pages_project_request",
+            side_effect=[
+                None,
+                {"production_branch": "main", "subdomain": "my-site.pages.dev"},
+            ],
+        ) as request:
+            branch, url = cloudflare._ensure_pages_project("my-site", "a" * 32, "private-token")
+
+        self.assertEqual(branch, "main")
+        self.assertEqual(url, "https://my-site.pages.dev")
+        self.assertEqual(request.call_args_list[1].args[:3], ("POST", "my-site", "a" * 32))
+        self.assertEqual(
+            request.call_args_list[1].args[4],
+            {"name": "my-site", "production_branch": "main"},
+        )
 
     def test_cloudflare_failure_log_redacts_token(self) -> None:
         token = "cloudflare-private-token"
@@ -110,6 +180,11 @@ class CloudflareDeploymentTests(unittest.TestCase):
                 ),
                 patch.object(cloudflare.shutil, "which", return_value="wrangler"),
                 patch.object(cloudflare, "_wrangler_entrypoint", return_value=["node", "wrangler.js"]),
+                patch.object(
+                    cloudflare,
+                    "_ensure_pages_project",
+                    return_value=("main", "https://my-site.pages.dev"),
+                ),
                 patch.object(cloudflare.subprocess, "Popen", return_value=fake_process),
             ):
                 with self.assertRaises(cloudflare.DeploymentFailure) as raised:

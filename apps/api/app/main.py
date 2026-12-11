@@ -23,7 +23,14 @@ from .ai_assistant import (
 from .auth import current_owner_id, validate_auth_configuration
 from .analyzer import ArchiveValidationError, MAX_ARCHIVE_BYTES, analyze_zip
 from .build_config import default_config, validate_config
-from .cloudflare import PREVIEW_BRANCH, DeploymentFailure, cloudflare_status, validate_project_name
+from .cloudflare import (
+    PREVIEW_BRANCH,
+    PRODUCTION_ENVIRONMENT,
+    PREVIEW_ENVIRONMENT,
+    DeploymentFailure,
+    cloudflare_status,
+    validate_project_name,
+)
 from .github_import import GitHubImportError, download_public_repository
 from .storage import (
     ARTIFACTS_DIR,
@@ -74,6 +81,7 @@ class UpdateBuildConfig(BaseModel):
 
 class CreateDeployment(BaseModel):
     project_name: str = Field(min_length=1, max_length=58)
+    environment: Literal["production", "preview"] = PREVIEW_ENVIRONMENT
 
 
 class AIRequest(BaseModel):
@@ -643,19 +651,22 @@ def create_deployment(
             raise HTTPException(status_code=409, detail="This build already has a queued or running deployment.")
         deployment_id = str(uuid.uuid4())
         created_at = utc_now()
+        deployment_branch = (
+            PRODUCTION_ENVIRONMENT if payload.environment == PRODUCTION_ENVIRONMENT else PREVIEW_BRANCH
+        )
         connection.execute(
             """
             INSERT INTO deployments
                 (id, build_id, project_name, branch, status, created_at)
             VALUES (?, ?, ?, ?, 'queued', ?)
             """,
-            (deployment_id, build_id, project_name, PREVIEW_BRANCH, created_at),
+            (deployment_id, build_id, project_name, deployment_branch, created_at),
         )
     return {
         "id": deployment_id,
         "build_id": build_id,
         "project_name": project_name,
-        "branch": PREVIEW_BRANCH,
+        "branch": deployment_branch,
         "status": "queued",
         "created_at": created_at,
     }

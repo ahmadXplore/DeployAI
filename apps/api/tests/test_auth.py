@@ -1,7 +1,9 @@
+from datetime import datetime, timedelta, timezone
 import os
 import unittest
 from unittest.mock import Mock, patch
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError
 
@@ -53,7 +55,48 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(decode.call_args.kwargs["algorithms"], ["EdDSA"])
         self.assertEqual(decode.call_args.kwargs["issuer"], "https://auth.example.test")
         self.assertEqual(decode.call_args.kwargs["audience"], "https://auth.example.test")
+        self.assertEqual(decode.call_args.kwargs["leeway"], 60)
         self.assertEqual(decode.call_args.kwargs["options"]["require"], ["exp", "iss", "aud", "sub"])
+
+    def test_neon_auth_tolerates_only_small_iat_clock_skew(self) -> None:
+        issuer = "https://auth.example.test"
+        private_key = Ed25519PrivateKey.generate()
+        jwks_client = Mock()
+        jwks_client.get_signing_key_from_jwt.return_value = Mock(key=private_key.public_key())
+
+        for skew_seconds, accepted in ((30, True), (90, False)):
+            with self.subTest(skew_seconds=skew_seconds):
+                now = datetime.now(timezone.utc)
+                token = auth.jwt.encode(
+                    {
+                        "sub": "neon-user-123",
+                        "iat": now + timedelta(seconds=skew_seconds),
+                        "exp": now + timedelta(minutes=10),
+                        "iss": issuer,
+                        "aud": issuer,
+                    },
+                    private_key,
+                    algorithm="EdDSA",
+                    headers={"kid": "test-key"},
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "DEPLOYAI_AUTH_MODE": "neon",
+                            "NEON_AUTH_JWKS_URL": f"{issuer}/.well-known/jwks.json",
+                        },
+                    ),
+                    patch.object(auth, "validate_auth_configuration"),
+                    patch.object(auth, "_auth_origin", return_value=issuer),
+                    patch.object(auth, "_jwks_client", return_value=jwks_client),
+                ):
+                    if accepted:
+                        self.assertEqual(auth.current_owner_id(f"Bearer {token}"), "neon-user-123")
+                    else:
+                        with self.assertRaises(HTTPException) as raised:
+                            auth.current_owner_id(f"Bearer {token}")
+                        self.assertEqual(raised.exception.status_code, 401)
 
     def test_banned_neon_user_is_denied(self) -> None:
         jwks_client = Mock()

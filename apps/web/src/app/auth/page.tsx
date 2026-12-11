@@ -13,17 +13,42 @@ export default function AuthPage() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setError("");
+    setSuccess("");
     try {
-      const result = isSignUp
-        ? await authClient.signUp.email({ name: name.trim(), email: email.trim(), password })
-        : await authClient.signIn.email({ email: email.trim(), password });
+      if (isSignUp) {
+        const result = await authClient.signUp.email({
+          name: name.trim(),
+          email: email.trim(),
+          password,
+        });
+        if (result.error) {
+          setError(result.error.message || "Account creation failed.");
+          return;
+        }
+        setIsSignUp(false);
+        setName("");
+        setPassword("");
+        setSuccess("Account created. Check your email if verification is required, then sign in.");
+        return;
+      }
+
+      const result = await authClient.signIn.email({ email: email.trim(), password });
       if (result.error) {
-        setError(result.error.message || "Authentication failed.");
+        setError(result.error.message || "Sign-in failed.");
+        return;
+      }
+      const tokenResult = await authClient.token();
+      if (tokenResult.error || !tokenResult.data?.token) {
+        setError(
+          tokenResult.error?.message ||
+            "Could not start your session. Verify your email if required, then try signing in again.",
+        );
         return;
       }
       router.replace("/");
@@ -61,6 +86,7 @@ export default function AuthPage() {
         <h1>{isSignUp ? "Create your account" : "Welcome back"}</h1>
         <p>{isSignUp ? "Create an account to start managing your projects." : "Sign in to continue to your projects."}</p>
         {error && <div className="error-banner" role="alert">{error}</div>}
+        {success && <div className="success-banner" role="status">{success}</div>}
         <form className="auth-form" onSubmit={submit}>
           {isSignUp && (
             <label>
@@ -107,6 +133,7 @@ export default function AuthPage() {
             onClick={() => {
               setIsSignUp(!isSignUp);
               setError("");
+              setSuccess("");
             }}
           >
             {isSignUp ? "Sign in" : "Create account"}

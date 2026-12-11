@@ -1,3 +1,4 @@
+import json
 import os
 import queue
 import re
@@ -6,6 +7,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -17,7 +21,10 @@ from .build_files import MAX_ARTIFACT_BYTES, MAX_FILES, MAX_LOG_BYTES, sanitize_
 
 WRANGLER_VERSION = "4.172.1"
 PREVIEW_BRANCH = "deployai-preview"
+PRODUCTION_ENVIRONMENT = "production"
+PREVIEW_ENVIRONMENT = "preview"
 DEPLOYMENT_TIMEOUT_SECONDS = 15 * 60
+PAGES_API_TIMEOUT_SECONDS = 30
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$")
 ACCOUNT_ID_PATTERN = re.compile(r"^[a-fA-F0-9]{32}$")
 PAGES_URL_PATTERN = re.compile(r"https://[a-zA-Z0-9.-]+\.pages\.dev\b")
@@ -44,9 +51,9 @@ def cloudflare_status() -> dict:
     if not shutil.which("wrangler"):
         return {
             "configured": False,
-            "message": f"Install Wrangler {WRANGLER_VERSION} globally to enable preview deployments.",
+            "message": f"Install Wrangler {WRANGLER_VERSION} globally to enable Cloudflare Pages deployments.",
         }
-    return {"configured": True, "message": "Cloudflare Pages preview deployments are ready."}
+    return {"configured": True, "message": "Cloudflare Pages deployments are ready."}
 
 
 def validate_project_name(project_name: str) -> str:
@@ -142,7 +149,13 @@ def _extract_artifact(artifact_path: Path, destination: Path) -> None:
         raise DeploymentFailure("The build artifact contains no files to deploy.")
 
 
-def _command(executable: str, site_directory: Path, project_name: str, config_path: Path, build_id: str) -> list[str]:
+def _command(
+    executable: str,
+    site_directory: Path,
+    project_name: str,
+    branch: str,
+    build_id: str,
+) -> list[str]:
     arguments = [
         "pages",
         "deploy",
@@ -150,13 +163,91 @@ def _command(executable: str, site_directory: Path, project_name: str, config_pa
         "--project-name",
         project_name,
         "--branch",
-        PREVIEW_BRANCH,
+        branch,
         "--commit-message",
         f"DeployAI build {build_id[:8]}",
-        "--config",
-        str(config_path),
     ]
     return [*_wrangler_entrypoint(executable), *arguments]
+
+
+def _pages_project_request(
+    method: str,
+    project_name: str,
+    account_id: str,
+    token: str,
+    payload: dict | None = None,
+) -> dict | None:
+    projects_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/pages/projects"
+    if method == "GET":
+        project_path = urllib.parse.quote(project_name, safe="")
+        url = f"{projects_url}/{project_path}"
+    else:
+        url = projects_url
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PAGES_API_TIMEOUT_SECONDS) as response:
+            response_body = response.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        if (method == "GET" and exc.code == 404) or (method == "POST" and exc.code == 409):
+            return None
+        raise DeploymentFailure(
+            f"Cloudflare Pages project setup failed (HTTP {exc.code}). "
+            "Check that the API token has Pages: Edit permission."
+        ) from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise DeploymentFailure("Could not reach the Cloudflare Pages API.") from None
+
+    if len(response_body) > 1024 * 1024:
+        raise DeploymentFailure("Cloudflare returned an oversized Pages project response.")
+    try:
+        result = json.loads(response_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise DeploymentFailure("Cloudflare returned an invalid Pages project response.") from None
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise DeploymentFailure("Cloudflare rejected the Pages project setup request.")
+    project = result.get("result")
+    if not isinstance(project, dict):
+        raise DeploymentFailure("Cloudflare returned no Pages project details.")
+    return project
+
+
+def _ensure_pages_project(project_name: str, account_id: str, token: str) -> tuple[str, str]:
+    project = _pages_project_request("GET", project_name, account_id, token)
+    if project is None:
+        project = _pages_project_request(
+            "POST",
+            project_name,
+            account_id,
+            token,
+            {"name": project_name, "production_branch": "main"},
+        )
+    if project is None:
+        project = _pages_project_request("GET", project_name, account_id, token)
+    if project is None:
+        raise DeploymentFailure("Could not create or find the Cloudflare Pages project.")
+
+    production_branch = project.get("production_branch")
+    if not isinstance(production_branch, str) or not production_branch.strip():
+        raise DeploymentFailure("The Cloudflare Pages project has no production branch configured.")
+    subdomain = project.get("subdomain")
+    if (
+        isinstance(subdomain, str)
+        and subdomain.endswith(".pages.dev")
+        and re.fullmatch(r"[a-zA-Z0-9.-]+\.pages\.dev", subdomain)
+    ):
+        production_url = f"https://{subdomain}"
+    else:
+        production_url = f"https://{project_name}.pages.dev"
+    return production_branch, production_url
 
 
 def _deployment_url(output: str) -> str | None:
@@ -172,8 +263,11 @@ def deploy_artifact(
     project_name: str,
     build_id: str,
     heartbeat: Callable[[], None] | None = None,
+    environment: str = PREVIEW_ENVIRONMENT,
 ) -> tuple[str, str]:
     validate_project_name(project_name)
+    if environment not in {PREVIEW_ENVIRONMENT, PRODUCTION_ENVIRONMENT}:
+        raise DeploymentFailure("Choose either a production or preview deployment.")
     status = cloudflare_status()
     if not status["configured"]:
         raise DeploymentFailure(status["message"])
@@ -186,11 +280,15 @@ def deploy_artifact(
     with tempfile.TemporaryDirectory(prefix=f"deployai-deploy-{build_id[:8]}-") as temporary:
         workspace = Path(temporary)
         site_directory = workspace / "site"
-        config_path = workspace / "wrangler.toml"
         _extract_artifact(artifact_path, site_directory)
-        config_path.write_text(f'account_id = "{account_id}"\n', encoding="utf-8")
-        command = _command(executable, site_directory, project_name, config_path, build_id)
-        environment = {
+        production_branch, production_url = _ensure_pages_project(project_name, account_id, token)
+        if environment == PRODUCTION_ENVIRONMENT:
+            branch = production_branch
+        else:
+            branch = PREVIEW_BRANCH
+            production_url = None
+        command = _command(executable, site_directory, project_name, branch, build_id)
+        child_environment = {
             key: value
             for key, value in os.environ.items()
             if key.upper()
@@ -206,14 +304,15 @@ def deploy_artifact(
                 "HOME",
             }
         }
-        environment["CLOUDFLARE_API_TOKEN"] = token
-        environment["CI"] = "1"
-        exit_code, output = _run_wrangler(command, workspace, environment, token, heartbeat)
+        child_environment["CLOUDFLARE_ACCOUNT_ID"] = account_id
+        child_environment["CLOUDFLARE_API_TOKEN"] = token
+        child_environment["CI"] = "1"
+        exit_code, output = _run_wrangler(command, workspace, child_environment, token, heartbeat)
     output = output.replace(token, "[REDACTED_CLOUDFLARE_API_TOKEN]")
     log = sanitize_log(output)
     if exit_code:
         raise DeploymentFailure("Cloudflare Pages deployment failed. Check the deployment log.", log)
-    url = _deployment_url(output)
+    url = production_url if production_url else _deployment_url(output)
     if not url:
         raise DeploymentFailure("Wrangler finished without returning a Cloudflare Pages URL.", log)
     return url, log[:MAX_LOG_BYTES]

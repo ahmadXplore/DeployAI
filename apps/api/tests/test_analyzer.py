@@ -40,14 +40,14 @@ class AnalyzeZipTests(unittest.TestCase):
         self.assertTrue(result["supported"])
         self.assertEqual(result["source_directory"], "NewYear-main/site")
         self.assertEqual(result["output_directory"], ".")
-        self.assertIn("available at /Newyear.html", result["warnings"][0])
+        self.assertIn("publish /Newyear.html as the homepage", result["warnings"][0])
 
     def test_detects_alternate_html_filename_at_archive_root(self) -> None:
         result = analyze_zip(make_zip({"Newyear.html": "<h1>Hello</h1>", "audio/song.mp3": b"audio"}))
         self.assertEqual(result["framework"], "static-html")
         self.assertTrue(result["supported"])
         self.assertIsNone(result["source_directory"])
-        self.assertIn("Rename it to index.html", result["warnings"][0])
+        self.assertIn("publish /Newyear.html as the homepage", result["warnings"][0])
 
     def test_detects_vite_and_prefers_frozen_npm_install(self) -> None:
         package = json.dumps(

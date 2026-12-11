@@ -46,6 +46,8 @@ type Deployment = {
   log: string;
 };
 
+type DeploymentEnvironment = "production" | "preview";
+
 type Build = {
   id: string;
   status: string;
@@ -247,14 +249,18 @@ export default function Home() {
     }
   }
 
-  async function startDeployment(buildId: string, projectName: string) {
+  async function startDeployment(
+    buildId: string,
+    projectName: string,
+    environment: DeploymentEnvironment,
+  ) {
     setDeployingBuild(buildId);
     setError("");
     try {
       const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/deployments`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_name: projectName }),
+        body: JSON.stringify({ project_name: projectName, environment }),
       });
       if (!response.ok) throw new Error(await responseMessage(response));
       await refreshProjects();
@@ -493,16 +499,20 @@ export default function Home() {
                       buildId={build.id}
                       busy={deployingBuild === build.id}
                       disabled={build.deployments.some((deployment) => ["queued", "running"].includes(deployment.status))}
-                      onDeploy={(projectName) => void startDeployment(build.id, projectName)}
+                      onDeploy={(projectName, environment) =>
+                        void startDeployment(build.id, projectName, environment)
+                      }
                     />}
                     {build.deployments.length > 0 && <div className="deployment-history">
                       {build.deployments.map((deployment) => (
                         <div className="deployment-entry" key={deployment.id}>
                           <div className="deployment-entry-heading">
                             <span className={`tag ${deployment.status === "succeeded" ? "tag-ready" : deployment.status === "failed" ? "tag-failed" : "tag-review"}`}>
-                              {deployment.status} · {deployment.project_name}
+                              {deployment.status} · {deployment.branch === "production" ? "production" : "preview"} · {deployment.project_name}
                             </span>
-                            {deployment.deployment_url && <a className="text-button" href={deployment.deployment_url} target="_blank" rel="noreferrer">Open preview</a>}
+                            {deployment.deployment_url && <a className="text-button" href={deployment.deployment_url} target="_blank" rel="noreferrer">
+                              {deployment.branch === "production" ? "Open live site" : "Open preview"}
+                            </a>}
                           </div>
                           {deployment.error && <div className="build-error">{deployment.error}</div>}
                           {deployment.log && <details className="deployment-log">
@@ -548,19 +558,20 @@ function CloudflareDeployForm({
   buildId: string;
   busy: boolean;
   disabled: boolean;
-  onDeploy: (projectName: string) => void;
+  onDeploy: (projectName: string, environment: DeploymentEnvironment) => void;
 }) {
   const [projectName, setProjectName] = useState("");
+  const [environment, setEnvironment] = useState<DeploymentEnvironment>("production");
   const fieldId = useId();
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onDeploy(projectName);
+    onDeploy(projectName, environment);
   }
 
   return (
     <form className="deploy-form" onSubmit={submit}>
-      <label htmlFor={`cloudflare-pages-project-${fieldId}-${buildId}`}>Existing Cloudflare Pages project</label>
+      <label htmlFor={`cloudflare-pages-project-${fieldId}-${buildId}`}>Cloudflare Pages site name</label>
       <div className="deploy-form-row">
         <input
           id={`cloudflare-pages-project-${fieldId}-${buildId}`}
@@ -571,11 +582,26 @@ function CloudflareDeployForm({
           maxLength={58}
           required
         />
+        <select
+          aria-label="Deployment environment"
+          value={environment}
+          onChange={(event) =>
+            setEnvironment(event.target.value === "preview" ? "preview" : "production")
+          }
+          disabled={busy || disabled}
+        >
+          <option value="production">Production</option>
+          <option value="preview">Preview</option>
+        </select>
         <button className="secondary-button" type="submit" disabled={busy || disabled}>
-          {busy ? "Queuing…" : disabled ? "Deployment running…" : "Deploy preview"}
+          {busy ? "Queuing…" : disabled ? "Deployment running…" : environment === "production" ? "Deploy website" : "Deploy preview"}
         </button>
       </div>
-      <div className="upload-hint">Creates a preview on the deployai-preview branch.</div>
+      <div className="upload-hint">
+        {environment === "production"
+          ? "Creates the Pages project if needed and publishes its production URL."
+          : "Publishes a preview to the deployai-preview branch of an existing Pages project."}
+      </div>
     </form>
   );
 }

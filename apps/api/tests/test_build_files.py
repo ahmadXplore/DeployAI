@@ -61,6 +61,25 @@ class BuildFilesTests(unittest.TestCase):
                 self.assertEqual(file_count, 1)
                 self.assertEqual(artifact.namelist(), ["index.html"])
 
+    def test_artifact_uses_single_alternate_html_as_the_site_homepage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dist"
+            root.mkdir()
+            homepage = root / "Newyear.html"
+            homepage.write_text("<h1>Happy New Year</h1>", encoding="utf-8")
+            (root / "audio").mkdir()
+            (root / "audio" / "song.mp3").write_bytes(b"audio")
+            artifact_path = Path(temporary) / "artifact.zip"
+
+            create_artifact(root, artifact_path)
+
+            with zipfile.ZipFile(artifact_path) as artifact:
+                self.assertEqual(
+                    set(artifact.namelist()),
+                    {"Newyear.html", "audio/song.mp3", "index.html"},
+                )
+                self.assertEqual(artifact.read("index.html"), homepage.read_bytes())
+
     def test_redacts_credentials_and_limits_log_size(self) -> None:
         redacted = sanitize_log(
             "Authorization: Bearer abc123\nAPI_KEY=top-secret\ngsk_123456789012345678901234"

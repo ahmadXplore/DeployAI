@@ -3,12 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start"
+    "dev": "node scripts/next-with-root-env.cjs dev",
+    "build": "node scripts/next-with-root-env.cjs build",
+    "start": "node scripts/next-with-root-env.cjs start"
   },
   "dependencies": {
     "@neon/auth": "^0.8.2",
+    "@next/env": "16.5.1",
     "next": "16.5.1",
     "react": "19.1.1",
     "react-dom": "19.1.1"

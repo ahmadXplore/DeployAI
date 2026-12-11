@@ -623,7 +623,7 @@ def _run_deployment(deployment: Mapping[str, Any]) -> None:
         with connect() as connection:
             row = connection.execute(
                 """
-                SELECT d.project_name, d.build_id, b.status AS build_status, b.artifact_path
+                SELECT d.project_name, d.branch, d.build_id, b.status AS build_status, b.artifact_path
                 FROM deployments d JOIN builds b ON b.id = d.build_id
                 WHERE d.id = ?
                 """,
@@ -643,6 +643,7 @@ def _run_deployment(deployment: Mapping[str, Any]) -> None:
             row["project_name"],
             row["build_id"],
             heartbeat=heartbeat,
+            environment="production" if row["branch"] == "production" else "preview",
         )
         with connect() as connection:
             connection.execute(

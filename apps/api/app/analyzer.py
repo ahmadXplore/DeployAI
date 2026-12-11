@@ -258,8 +258,7 @@ def _build_plan(files: dict[str, zipfile.ZipInfo], package: dict, archive: zipfi
     if html_files:
         if "index.html" not in html_files:
             warnings.append(
-                f"No index.html was found; the page will be available at /{html_files[0]}. "
-                "Rename it to index.html to use the site's root URL."
+                f"No index.html was found; DeployAI will publish /{html_files[0]} as the homepage."
             )
         return BuildPlan(
             "static-html",

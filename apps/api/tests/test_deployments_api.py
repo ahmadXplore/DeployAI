@@ -95,6 +95,21 @@ class CreateDeploymentTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.status_code, 422)
 
+    def test_production_deployment_is_marked_for_worker_routing(self) -> None:
+        deployment = main.create_deployment(
+            BUILD_ID,
+            main.CreateDeployment(project_name="my-test-site", environment="production"),
+            storage.LOCAL_OWNER_ID,
+        )
+
+        self.assertEqual(deployment["status"], "queued")
+        self.assertEqual(deployment["branch"], "production")
+        with storage.connect() as connection:
+            row = connection.execute(
+                "SELECT branch FROM deployments WHERE id = ?", (deployment["id"],)
+            ).fetchone()
+        self.assertEqual(row["branch"], "production")
+
 
 if __name__ == "__main__":
     unittest.main()

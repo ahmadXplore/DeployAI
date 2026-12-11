@@ -1,6 +1,6 @@
 # DeployAI
 
-DeployAI is an AI-assisted CI/CD platform. This repository implements local project analysis, AI summaries and build diagnosis, isolated builds, and optional Cloudflare Pages preview deployment.
+DeployAI is an AI-assisted CI/CD platform. This repository implements local project analysis, AI summaries and build diagnosis, isolated builds, and Cloudflare Pages deployments.
 
 ## Current milestone
 
@@ -14,9 +14,9 @@ DeployAI is an AI-assisted CI/CD platform. This repository implements local proj
 - Validate and download a bounded ZIP of build output. Environment files, dependency directories, and unsafe paths are excluded or rejected.
 - Static HTML projects do not execute code and can produce an artifact without Docker.
 - Generate project summaries and failed-build suggestions with local Ollama or hosted Groq. AI suggestions are advisory and never modify source code or run commands.
-- Deploy successful build artifacts to an existing Cloudflare Pages project as a preview on the `deployai-preview` branch.
+- Deploy a successful build to a Cloudflare Pages production URL, creating the Pages project when needed, or deploy a preview to the `deployai-preview` branch of an existing project.
 
-**Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Local mode is unauthenticated and must stay bound to localhost. Neon Auth adds login and owner-scoped API access, but does not make user-controlled builds safe for public hosting; run one worker and do not accept public builds yet. Deployments upload the validated artifact to Cloudflare and create a public preview URL.
+**Builds and deployments require trust and caution.** A build executes project scripts and dependency install hooks. The container has outbound network access so dependencies can be downloaded; egress is not restricted to package registries. Docker shares the host kernel. Local mode is unauthenticated and must stay bound to localhost. Neon Auth adds login and owner-scoped API access, but does not make user-controlled builds safe for public hosting; run one worker and do not accept public builds yet. Production deployments publish a public website; only deploy projects you trust.
 
 ## Run locally
 
@@ -77,7 +77,7 @@ The app supports optional Neon Managed Auth with Postgres-backed project ownersh
 
 This is an authentication and ownership foundation, not a public hosting launch. Uploaded sources, build workspaces, and artifacts still use local disk and need durable shared storage for multi-host deployment. Builds still execute user-controlled scripts in Docker with unrestricted outbound network access and a shared host kernel. Stronger isolation, abuse controls, durable storage, deployment credential design, and a security review are required before accepting public users or builds.
 
-## Configure Cloudflare Pages previews
+## Configure Cloudflare Pages deployments
 
 1. Install the pinned Wrangler CLI globally before configuring credentials:
 
@@ -85,12 +85,15 @@ This is an authentication and ownership foundation, not a public hosting launch.
    npm install --global wrangler@4.172.1
    ```
 
-2. Create a Cloudflare API token restricted to the account and **Pages: Edit** permission. Find the account ID in the Cloudflare dashboard.
+2. Create a Cloudflare API token restricted to the account and **Pages: Edit** (Pages Write) permission. Find the account ID in the Cloudflare dashboard.
 3. Edit the repository-root `.env` file and fill in the Cloudflare token and account ID values. Both the API and worker load this same file automatically when they start. The account ID is a 32-character hexadecimal value.
 
    The `.env` file is plain text on your computer. It is ignored by Git, but anyone with access to your computer can read it. Keep it private and do not paste its contents into chat or commit it. The credentials are not stored in DeployAI's database or sent to the browser; they are passed to the local Wrangler process.
-4. Restart the API and worker after editing `.env`. The dashboard should report that Cloudflare Pages previews are ready.
-5. After a successful build, enter the name of an **existing** Pages project and choose **Deploy preview**. DeployAI uses the `deployai-preview` branch, records the status and sanitized log locally, and displays the returned preview URL. It does not create Pages projects or deploy to the production branch.
+4. Restart the API and worker after editing `.env`. The dashboard should report that Cloudflare Pages deployments are ready.
+5. After a successful build, enter a lowercase Pages site name and choose **Production**. DeployAI creates that Pages project if it does not exist, deploys to its configured production branch (or creates it with `main`), and displays the stable public `*.pages.dev` URL. This publishes the current build to the production site.
+6. To test without replacing the production site, select **Preview**. DeployAI creates the Pages project if needed and deploys to the `deployai-preview` branch.
+
+The public URL can be opened directly in any browser. Search engines do not necessarily list a new website immediately; indexing is controlled by the search engine and can require submitting the site in its webmaster tools.
 
 ## Configure AI assistance
 
@@ -112,7 +115,7 @@ The default Groq model is `llama-3.3-70b-versatile`; set `DEPLOYAI_GROQ_MODEL` i
 
 ## Import a public GitHub repository
 
-When creating a project, enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the repository's default branch, or enter a branch name. GitHub imports are restricted to `github.com` repository URLs and public repositories; private-repository OAuth and webhooks are not included. The archive is limited to 20 MB and undergoes the same ZIP validation and analysis as an uploaded file. Importing does not start a build. DeployAI recognizes a single `.html` entry in a nested project folder; if it is not named `index.html`, it can be opened at its filename (for example `/Newyear.html`) but will not serve at the domain root.
+When creating a project, enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the repository's default branch, or enter a branch name. GitHub imports are restricted to `github.com` repository URLs and public repositories; private-repository OAuth and webhooks are not included. The archive is limited to 20 MB and undergoes the same ZIP validation and analysis as an uploaded file. Importing does not start a build. DeployAI recognizes a single `.html` entry in a nested project folder and adds it as `index.html` in the build artifact, so a site such as `Newyear.html` loads from the deployed root URL without renaming the original file.
 
 ## Try a build
 
@@ -120,7 +123,7 @@ When creating a project, enter a public repository URL such as `https://github.c
 2. Review and save the install command, build script, optional test script, and output directory.
 3. Start Docker Desktop and the API, worker, and web app.
 4. Choose **Build project**. Follow the queued/running stages and inspect logs or errors.
-5. On success, download the build artifact ZIP or enter an existing Cloudflare Pages project name and deploy a preview.
+5. On success, download the build artifact ZIP or enter a Cloudflare Pages site name and deploy to production or preview.
 
 The worker performs static-file copies without Docker because no uploaded code needs to execute. Node.js projects require a reachable Docker Engine.
 

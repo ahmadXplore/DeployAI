@@ -82,6 +82,8 @@ def create_artifact(output_directory: Path, destination: Path) -> tuple[int, int
     total_bytes = 0
     file_count = 0
     seen_paths: dict[str, tuple[str, bool]] = {}
+    root_html_files: list[Path] = []
+    root_has_index = False
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as artifact:
         for current, directories, filenames in os.walk(root, followlinks=False):
             current_path = Path(current)
@@ -103,6 +105,11 @@ def create_artifact(output_directory: Path, destination: Path) -> tuple[int, int
                 resolved = source.resolve(strict=True)
                 if not resolved.is_relative_to(root):
                     raise ArchiveValidationError("Build output contains a file outside its output directory.")
+                if current_path == root:
+                    if name == "index.html":
+                        root_has_index = True
+                    elif name.casefold().endswith(".html"):
+                        root_html_files.append(source)
                 size = source.stat().st_size
                 total_bytes += size
                 file_count += 1
@@ -131,6 +138,16 @@ def create_artifact(output_directory: Path, destination: Path) -> tuple[int, int
                         raise ArchiveValidationError("Build output contains colliding file paths.")
                     seen_paths[canonical] = (entry_path, is_directory)
                 artifact.write(source, relative)
+        if not root_has_index and root_html_files:
+            homepage = min(root_html_files, key=lambda path: path.name.casefold())
+            homepage_size = homepage.stat().st_size
+            if file_count >= MAX_FILES or total_bytes + homepage_size > MAX_ARTIFACT_BYTES:
+                raise ArchiveValidationError(
+                    "Adding the generated index.html homepage would exceed the artifact size limit."
+                )
+            artifact.write(homepage, "index.html")
+            file_count += 1
+            total_bytes += homepage_size
     if file_count == 0:
         destination.unlink(missing_ok=True)
         raise ArchiveValidationError("The configured output directory contains no files.")
