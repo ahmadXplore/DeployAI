@@ -90,11 +90,29 @@ class AIProviderTests(unittest.TestCase):
         self.assertEqual(result, "Summary")
         self.assertEqual(request.full_url, ai_assistant.GROQ_API_URL)
         self.assertEqual(request.get_header("Authorization"), "Bearer gsk_test")
+        self.assertEqual(request.get_header("User-agent"), "DeployAI/0.3")
         self.assertEqual(payload["model"], ai_assistant.DEFAULT_GROQ_MODEL)
 
     def test_groq_requires_api_key(self) -> None:
         with patch.dict(os.environ, {}, clear=True), self.assertRaises(ai_assistant.AIUnavailableError):
             ai_assistant._complete("groq", "Summarize safely.", {})
+
+    def test_groq_distinguishes_401_and_403_errors(self) -> None:
+        for code, expected in (
+            (401, "Groq rejected the API key. Check DEPLOYAI_GROQ_API_KEY in .env."),
+            (403, "Groq denied the request (HTTP 403). Check your Groq API key permissions or model access."),
+        ):
+            error = ai_assistant.urllib.error.HTTPError(
+                ai_assistant.GROQ_API_URL, code, "Forbidden", {}, None
+            )
+            with (
+                self.subTest(code=code),
+                patch.dict(os.environ, {"DEPLOYAI_GROQ_API_KEY": "gsk_test"}, clear=True),
+                patch.object(ai_assistant.urllib.request, "urlopen", side_effect=error),
+                self.assertRaises(ai_assistant.AIRequestError) as raised,
+            ):
+                ai_assistant._complete("groq", "Summarize safely.", {})
+            self.assertEqual(str(raised.exception), expected)
 
 
 if __name__ == "__main__":

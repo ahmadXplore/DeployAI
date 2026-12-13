@@ -163,7 +163,7 @@ def _complete(provider: AIProvider, instruction: str, context: dict) -> str:
             "options": {"temperature": 0.2},
         }
     elif provider == "groq":
-        api_key = os.environ.get("DEPLOYAI_GROQ_API_KEY", "").strip()
+        api_key = os.environ.get("DEPLOYAI_GROQ_API_KEY", "").strip().strip("\"'")
         if not api_key:
             raise AIUnavailableError(
                 "Groq is not configured. Add DEPLOYAI_GROQ_API_KEY to the root .env file."
@@ -173,6 +173,8 @@ def _complete(provider: AIProvider, instruction: str, context: dict) -> str:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "DeployAI/0.3",
         }
         payload = {
             "model": model,
@@ -196,9 +198,13 @@ def _complete(provider: AIProvider, instruction: str, context: dict) -> str:
         with urllib.request.urlopen(request, timeout=AI_TIMEOUT_SECONDS) as response:
             result = json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        if provider == "groq" and exc.code in {401, 403}:
+        if provider == "groq" and exc.code == 401:
             raise AIRequestError(
                 "Groq rejected the API key. Check DEPLOYAI_GROQ_API_KEY in .env."
+            ) from exc
+        if provider == "groq" and exc.code == 403:
+            raise AIRequestError(
+                "Groq denied the request (HTTP 403). Check your Groq API key permissions or model access."
             ) from exc
         raise AIRequestError(f"The {provider} request failed with HTTP {exc.code}.") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
