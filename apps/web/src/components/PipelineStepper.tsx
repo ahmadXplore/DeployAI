@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import { formatStageName, formatTimestamp } from "@/lib/api";
 import type { AIProvider, AIStatus, Build, BuildStage } from "@/types/deployai";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 
 const PIPELINE_STAGES = [
   "validating",
@@ -321,7 +322,9 @@ export function PipelineStepper({
           )}
 
           {aiResults[`build-${activeBuild.id}`] && (
-            <div className="ai-box">{aiResults[`build-${activeBuild.id}`]}</div>
+            <div className="ai-box">
+              <MarkdownRenderer content={aiResults[`build-${activeBuild.id}`]} />
+            </div>
           )}
         </div>
       )}

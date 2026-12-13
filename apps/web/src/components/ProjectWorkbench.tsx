@@ -12,6 +12,7 @@ import type {
   Project,
   WorkbenchTab,
 } from "@/types/deployai";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PipelineStepper } from "./PipelineStepper";
 
 type ProjectWorkbenchProps = {
@@ -322,7 +323,9 @@ export function ProjectWorkbench({
                 )}
 
                 {aiResults[`project-${project.id}`] ? (
-                  <div className="ai-box">{aiResults[`project-${project.id}`]}</div>
+                  <div className="ai-box">
+                    <MarkdownRenderer content={aiResults[`project-${project.id}`]} />
+                  </div>
                 ) : (
                   <p className="hint" style={{ marginTop: 8 }}>
                     AI never executes commands or edits source files. Click <strong>Summarize</strong> to generate next-step checks.
