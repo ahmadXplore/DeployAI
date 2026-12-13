@@ -48,7 +48,13 @@ export default function AuthPage() {
         setError(result.error.message || "Sign-in failed.");
         return;
       }
-      const tokenResult = await authClient.token();
+      const tokenResult = await authClient.token({
+        fetchOptions: {
+          headers: {
+            "X-Force-Fetch": "true",
+          },
+        },
+      });
       if (tokenResult.error || !tokenResult.data?.token) {
         setError(
           tokenResult.error?.message ||
@@ -62,7 +68,6 @@ export default function AuthPage() {
         // Ignore storage errors in restricted browser contexts.
       }
       router.replace("/");
-      router.refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Authentication failed.");
     } finally {

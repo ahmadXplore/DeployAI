@@ -7,7 +7,15 @@ export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   if (process.env.NEXT_PUBLIC_DEPLOYAI_AUTH_MODE === "neon") {
-    const { data, error } = await authClient.token();
+    // Bypass @neon/auth's client getSession cache hook, which otherwise intercepts
+    // /api/auth/token right after getSession() and returns { session, user } without .token.
+    const { data, error } = await authClient.token({
+      fetchOptions: {
+        headers: {
+          "X-Force-Fetch": "true",
+        },
+      },
+    });
     if (error) throw new Error(error.message || "Could not restore your sign-in session.");
     const token = data?.token;
     if (!token) throw new Error("Your session has expired. Sign in again to continue.");
