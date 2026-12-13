@@ -10,7 +10,7 @@ from .build_files import sanitize_log
 
 AIProvider = Literal["ollama", "groq"]
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
 AI_TIMEOUT_SECONDS = 45
 MAX_RESPONSE_LENGTH = 12_000
@@ -183,7 +183,7 @@ def _complete(provider: AIProvider, instruction: str, context: dict) -> str:
                 {"role": "user", "content": json.dumps(context, ensure_ascii=True)},
             ],
             "temperature": 0.2,
-            "max_tokens": 1200,
+            "max_tokens": 1600,
         }
     else:
         raise AIRequestError("Choose either Ollama or Groq as the AI provider.")
@@ -205,6 +205,10 @@ def _complete(provider: AIProvider, instruction: str, context: dict) -> str:
         if provider == "groq" and exc.code == 403:
             raise AIRequestError(
                 "Groq denied the request (HTTP 403). Check your Groq API key permissions or model access."
+            ) from exc
+        if provider == "groq" and exc.code == 404:
+            raise AIRequestError(
+                f"Groq model '{model}' was not found. Update DEPLOYAI_GROQ_MODEL in .env."
             ) from exc
         raise AIRequestError(f"The {provider} request failed with HTTP {exc.code}.") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:

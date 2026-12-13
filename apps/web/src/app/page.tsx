@@ -56,7 +56,7 @@ export default function Home() {
   });
   const [aiStatus, setAIStatus] = useState<AIStatus>({
     ollama: { configured: true, model: "llama3.2" },
-    groq: { configured: false, model: "llama-3.3-70b-versatile" },
+    groq: { configured: false, model: "openai/gpt-oss-120b" },
   });
   const [aiProvider, setAIProvider] = useState<AIProvider>("ollama");
   const [aiBusyKey, setAIBusyKey] = useState<string | null>(null);
@@ -140,7 +140,7 @@ export default function Home() {
           setAIStatus(
             health.ai ?? {
               ollama: { configured: true, model: "llama3.2" },
-              groq: { configured: false, model: "llama-3.3-70b-versatile" },
+              groq: { configured: false, model: "openai/gpt-oss-120b" },
             },
           );
         }

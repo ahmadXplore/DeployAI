@@ -111,7 +111,7 @@ To use hosted Groq instead, create an API key in the [Groq console](https://cons
 DEPLOYAI_GROQ_API_KEY=your_groq_api_key
 ```
 
-The default Groq model is `llama-3.3-70b-versatile`; set `DEPLOYAI_GROQ_MODEL` if you want a different supported model. AI requests start only when you click a summary or diagnosis button. Groq receives framework/build metadata and classified error categories, **not uploaded source code or raw build logs**. Ollama receives sanitized build logs locally. Responses are suggestions only; DeployAI does not apply changes or execute AI-generated commands. Hosted usage may be subject to Groq account limits or charges.
+The default Groq model is `openai/gpt-oss-120b`; set `DEPLOYAI_GROQ_MODEL` if you want a different supported model. AI requests start only when you click a summary or diagnosis button. Groq receives framework/build metadata and classified error categories, **not uploaded source code or raw build logs**. Ollama receives sanitized build logs locally. Responses are suggestions only; DeployAI does not apply changes or execute AI-generated commands. Hosted usage may be subject to Groq account limits or charges.
 
 ## Import a public GitHub repository
 
