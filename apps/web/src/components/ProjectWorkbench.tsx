@@ -1,0 +1,818 @@
+"use client";
+
+import { ChangeEvent, FormEvent, useEffect, useId, useState } from "react";
+
+import { formatFramework, formatRelativeDate } from "@/lib/api";
+import type {
+  AIProvider,
+  AIStatus,
+  BuildConfig,
+  CloudflareStatus,
+  DeploymentEnvironment,
+  Project,
+  WorkbenchTab,
+} from "@/types/deployai";
+import { PipelineStepper } from "./PipelineStepper";
+
+type ProjectWorkbenchProps = {
+  project: Project;
+  cloudflareStatus: CloudflareStatus;
+  aiProvider: AIProvider;
+  aiStatus: AIStatus;
+  aiBusyKey: string | null;
+  aiResults: Record<string, string>;
+  aiErrors: Record<string, string>;
+  buildingProject: string | null;
+  deployingBuild: string | null;
+  downloadingBuild: string | null;
+  onBack: () => void;
+  onUploadSource: (projectId: string, file: File) => Promise<void>;
+  onSaveConfig: (projectId: string, config: BuildConfig) => Promise<void>;
+  onStartBuild: (projectId: string) => Promise<void>;
+  onCancelBuild: (buildId: string) => Promise<void>;
+  onDownloadArtifact: (buildId: string, artifactUrl: string) => Promise<void>;
+  onStartDeployment: (
+    buildId: string,
+    projectName: string,
+    environment: DeploymentEnvironment,
+  ) => Promise<void>;
+  onRequestSummary: (projectId: string) => void;
+  onRequestDiagnosis: (buildId: string) => void;
+};
+
+export function ProjectWorkbench({
+  project,
+  cloudflareStatus,
+  aiProvider,
+  aiStatus,
+  aiBusyKey,
+  aiResults,
+  aiErrors,
+  buildingProject,
+  deployingBuild,
+  downloadingBuild,
+  onBack,
+  onUploadSource,
+  onSaveConfig,
+  onStartBuild,
+  onCancelBuild,
+  onDownloadArtifact,
+  onStartDeployment,
+  onRequestSummary,
+  onRequestDiagnosis,
+}: ProjectWorkbenchProps) {
+  const [tab, setTab] = useState<WorkbenchTab>("overview");
+  const [uploadingSource, setUploadingSource] = useState(false);
+  const [sourceError, setSourceError] = useState("");
+
+  const latestSucceededBuild = project.builds.find(
+    (b) => b.status === "succeeded" && b.artifact_available,
+  );
+  const allDeployments = project.builds.flatMap((build) =>
+    build.deployments.map((d) => ({ ...d, buildId: build.id })),
+  );
+  const liveBuild = project.builds.find((b) =>
+    ["queued", "running"].includes(b.status),
+  );
+
+  async function handleZipUpload(event: ChangeEvent<HTMLInputElement>) {
+    const selected = event.target.files?.[0];
+    if (!selected) return;
+    setUploadingSource(true);
+    setSourceError("");
+    try {
+      await onUploadSource(project.id, selected);
+    } catch (reason) {
+      setSourceError(
+        reason instanceof Error ? reason.message : "Could not upload ZIP archive.",
+      );
+    } finally {
+      setUploadingSource(false);
+      event.target.value = "";
+    }
+  }
+
+  async function handleBuildClick() {
+    await onStartBuild(project.id);
+    setTab("pipeline");
+  }
+
+  return (
+    <div className="animate-in">
+      {/* Workbench Header */}
+      <section className="workbench-header">
+        <div className="workbench-top">
+          <div className="workbench-id">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onBack}
+              aria-label="Back to projects"
+            >
+              ← Back
+            </button>
+            <div className="p-avatar" style={{ width: 42, height: 42, fontSize: 17 }}>
+              {project.name.charAt(0).toUpperCase()}
+            </div>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap" }}>
+                <h1 className="page-title" style={{ fontSize: 21 }}>
+                  {project.name}
+                </h1>
+                {project.analysis ? (
+                  <span
+                    className={`badge ${
+                      project.analysis.supported ? "badge-signal" : "badge-warn"
+                    }`}
+                  >
+                    {formatFramework(project.analysis.framework)}
+                  </span>
+                ) : (
+                  <span className="badge badge-muted">No source uploaded</span>
+                )}
+                {liveBuild && (
+                  <span className="badge badge-warn">
+                    {liveBuild.status}
+                    {liveBuild.current_stage
+                      ? ` · ${liveBuild.current_stage.replaceAll("_", " ")}`
+                      : ""}
+                  </span>
+                )}
+              </div>
+              <div className="p-meta" style={{ marginTop: 4 }}>
+                <span className="mono">#{project.id.slice(0, 8)}</span> ·{" "}
+                {project.source_filename ?? "No ZIP attached"} · Created{" "}
+                {formatRelativeDate(project.created_at)}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label
+              className="btn btn-secondary btn-sm"
+              style={{ cursor: uploadingSource ? "wait" : "pointer" }}
+            >
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                onChange={handleZipUpload}
+                disabled={uploadingSource}
+                style={{ display: "none" }}
+              />
+              {uploadingSource
+                ? "Uploading…"
+                : project.source_filename
+                ? "Replace ZIP"
+                : "Upload ZIP"}
+            </label>
+
+            {project.analysis?.supported && project.build_config && (
+              <button
+                type="button"
+                className="btn btn-signal btn-sm"
+                disabled={buildingProject === project.id || Boolean(liveBuild)}
+                onClick={() => void handleBuildClick()}
+              >
+                {buildingProject === project.id
+                  ? "Queuing…"
+                  : liveBuild
+                  ? "Build active…"
+                  : "Run build →"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {sourceError && (
+          <div className="banner banner-error" style={{ marginBottom: 14 }}>
+            {sourceError}
+          </div>
+        )}
+
+        <div className="workbench-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "overview"}
+            className={`wb-tab ${tab === "overview" ? "active" : ""}`}
+            onClick={() => setTab("overview")}
+          >
+            Overview &amp; Build Plan
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "pipeline"}
+            className={`wb-tab ${tab === "pipeline" ? "active" : ""}`}
+            onClick={() => setTab("pipeline")}
+          >
+            Pipeline &amp; Logs
+            <span className="badge badge-muted tabular" style={{ padding: "1px 7px" }}>
+              {project.builds.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "deployments"}
+            className={`wb-tab ${tab === "deployments" ? "active" : ""}`}
+            onClick={() => setTab("deployments")}
+          >
+            Cloudflare Deployments
+            <span className="badge badge-muted tabular" style={{ padding: "1px 7px" }}>
+              {allDeployments.length}
+            </span>
+          </button>
+        </div>
+      </section>
+
+      {/* TAB 1: OVERVIEW & PLAN */}
+      {tab === "overview" && (
+        <div className="wb-grid animate-in">
+          {/* Left Column: Analysis + AI Summary */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">Static Source Analysis</h2>
+                  <p className="panel-sub">Detected automatically from your uploaded archive</p>
+                </div>
+                {project.analysis && (
+                  <span className="badge badge-signal tabular">
+                    {Math.round(project.analysis.confidence * 100)}% match
+                  </span>
+                )}
+              </div>
+
+              {project.analysis ? (
+                <>
+                  <div className="confidence-bar">
+                    <div
+                      className="confidence-fill"
+                      style={{ width: `${Math.round(project.analysis.confidence * 100)}%` }}
+                    />
+                  </div>
+                  <div className="kv-list">
+                    <div className="kv-row">
+                      <span>Framework</span>
+                      <strong>{formatFramework(project.analysis.framework)}</strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>Package manager</span>
+                      <code>{project.analysis.package_manager ?? "None (Static)"}</code>
+                    </div>
+                    <div className="kv-row">
+                      <span>Detected install</span>
+                      <code>{project.analysis.install_command ?? "No install needed"}</code>
+                    </div>
+                    <div className="kv-row">
+                      <span>Detected build</span>
+                      <code>{project.analysis.build_command ?? "Direct static copy"}</code>
+                    </div>
+                    <div className="kv-row">
+                      <span>Output directory</span>
+                      <code>{project.analysis.output_directory}</code>
+                    </div>
+                    {project.analysis.source_directory && (
+                      <div className="kv-row">
+                        <span>Unwrapped root folder</span>
+                        <code>{project.analysis.source_directory}</code>
+                      </div>
+                    )}
+                  </div>
+
+                  {project.analysis.warnings.length > 0 && (
+                    <div className="banner banner-info" style={{ marginTop: 14, marginBottom: 0 }}>
+                      <span style={{ fontSize: 12.5 }}>{project.analysis.warnings[0]}</span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="empty-state" style={{ padding: "28px 16px" }}>
+                  <p style={{ marginBottom: 0 }}>
+                    Upload a <code>.zip</code> archive using the <strong>Upload ZIP</strong> button above to analyze its stack and unlock builds.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {project.analysis && (
+              <div className="panel">
+                <div className="panel-head" style={{ marginBottom: 6 }}>
+                  <div>
+                    <h2 className="panel-title">AI Project Summary</h2>
+                    <p className="panel-sub">
+                      Advisory summary from detected metadata ({aiProvider === "ollama" ? "Local Ollama" : "Hosted Groq"})
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={aiBusyKey !== null || !aiStatus[aiProvider].configured}
+                    onClick={() => onRequestSummary(project.id)}
+                  >
+                    {aiBusyKey === `project-${project.id}` ? "Thinking…" : "Summarize"}
+                  </button>
+                </div>
+
+                {aiErrors[`project-${project.id}`] && (
+                  <div className="banner banner-error" style={{ marginTop: 10, marginBottom: 0 }}>
+                    {aiErrors[`project-${project.id}`]}
+                  </div>
+                )}
+
+                {aiResults[`project-${project.id}`] ? (
+                  <div className="ai-box">{aiResults[`project-${project.id}`]}</div>
+                ) : (
+                  <p className="hint" style={{ marginTop: 8 }}>
+                    AI never executes commands or edits source files. Click <strong>Summarize</strong> to generate next-step checks.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Right Column: Build Config Editor */}
+          <div className="panel">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">Build Plan Configuration</h2>
+                <p className="panel-sub">Allowlisted commands and verified output path</p>
+              </div>
+            </div>
+
+            {project.analysis?.supported && project.build_config ? (
+              <BuildPlanEditor
+                key={`${project.id}-${project.build_config.updated_at ?? ""}`}
+                project={project}
+                building={buildingProject === project.id || Boolean(liveBuild)}
+                onSave={(cfg) => onSaveConfig(project.id, cfg)}
+                onBuild={() => void handleBuildClick()}
+              />
+            ) : (
+              <div className="empty-state" style={{ padding: "28px 16px" }}>
+                <p style={{ marginBottom: 0 }}>
+                  {project.analysis
+                    ? "This project type is not supported by the isolated build worker yet."
+                    : "Upload a supported Static HTML, React + Vite, or Next.js static export archive to configure its build."}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: PIPELINE & LOGS */}
+      {tab === "pipeline" && (
+        <PipelineStepper
+          builds={project.builds}
+          aiProvider={aiProvider}
+          aiStatus={aiStatus}
+          aiBusyKey={aiBusyKey}
+          aiResults={aiResults}
+          aiErrors={aiErrors}
+          downloadingBuild={downloadingBuild}
+          onCancelBuild={(id) => void onCancelBuild(id)}
+          onDownloadArtifact={(id, url) => void onDownloadArtifact(id, url)}
+          onRequestDiagnosis={onRequestDiagnosis}
+        />
+      )}
+
+      {/* TAB 3: CLOUDFLARE DEPLOYMENTS */}
+      {tab === "deployments" && (
+        <div className="wb-grid animate-in">
+          <div className="panel">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">Deploy to Cloudflare Pages</h2>
+                <p className="panel-sub">Publish your latest verified build artifact globally</p>
+              </div>
+              <span
+                className={`badge ${
+                  cloudflareStatus.configured ? "badge-ok" : "badge-warn"
+                }`}
+              >
+                {cloudflareStatus.configured ? "Wrangler ready" : "Not configured"}
+              </span>
+            </div>
+
+            {!cloudflareStatus.configured ? (
+              <div className="banner banner-info" style={{ marginBottom: 0 }}>
+                {cloudflareStatus.message}
+              </div>
+            ) : !latestSucceededBuild ? (
+              <div className="empty-state" style={{ padding: "28px 16px" }}>
+                <h3>No deployable artifact yet</h3>
+                <p>
+                  Run a successful build first. Once an artifact ZIP is generated, you can deploy it to Production or Preview here.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setTab("pipeline")}
+                >
+                  Go to Pipeline &amp; Logs
+                </button>
+              </div>
+            ) : (
+              <CloudflareDeployPanel
+                buildId={latestSucceededBuild.id}
+                busy={deployingBuild === latestSucceededBuild.id}
+                disabled={latestSucceededBuild.deployments.some((d) =>
+                  ["queued", "running"].includes(d.status),
+                )}
+                onDeploy={(siteName, env) =>
+                  void onStartDeployment(latestSucceededBuild.id, siteName, env)
+                }
+              />
+            )}
+          </div>
+
+          <div className="panel">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">Deployment History</h2>
+                <p className="panel-sub">Recent Production and Preview rollouts for this project</p>
+              </div>
+            </div>
+
+            {allDeployments.length === 0 ? (
+              <p className="hint">No Cloudflare Pages deployments triggered for this project yet.</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {allDeployments.map((deployment) => (
+                  <div
+                    key={deployment.id}
+                    style={{
+                      border: "1px solid var(--border)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 12,
+                      background: "var(--bg-canvas)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <span
+                          className={`badge ${
+                            deployment.status === "succeeded"
+                              ? "badge-ok"
+                              : deployment.status === "failed"
+                              ? "badge-err"
+                              : "badge-warn"
+                          }`}
+                        >
+                          {deployment.status}
+                        </span>
+                        <strong style={{ fontSize: 13 }}>{deployment.project_name}</strong>
+                        <span className="badge badge-muted mono">{deployment.branch}</span>
+                      </div>
+
+                      {deployment.deployment_url && (
+                        <a
+                          href={deployment.deployment_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn btn-secondary btn-sm"
+                          style={{ textDecoration: "none" }}
+                        >
+                          {deployment.branch === "production" ? "Open live site ↗" : "Open preview ↗"}
+                        </a>
+                      )}
+                    </div>
+
+                    {deployment.error && (
+                      <div className="banner banner-error" style={{ marginTop: 10, marginBottom: 0 }}>
+                        {deployment.error}
+                      </div>
+                    )}
+
+                    {deployment.log && (
+                      <details style={{ marginTop: 10 }}>
+                        <summary
+                          style={{
+                            cursor: "pointer",
+                            fontSize: 12,
+                            color: "var(--ink-secondary)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          View Wrangler output
+                        </summary>
+                        <pre
+                          className="terminal-body"
+                          style={{
+                            marginTop: 8,
+                            background: "var(--obsidian)",
+                            borderRadius: 6,
+                            maxHeight: 200,
+                          }}
+                        >
+                          {deployment.log}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BuildPlanEditor({
+  project,
+  building,
+  onSave,
+  onBuild,
+}: {
+  project: Project;
+  building: boolean;
+  onSave: (config: BuildConfig) => Promise<void>;
+  onBuild: () => void;
+}) {
+  const initial = project.build_config!;
+  const scripts = project.analysis?.available_scripts ?? [];
+  const packageManager = project.analysis?.package_manager;
+
+  const [installCommand, setInstallCommand] = useState(initial.install_command ?? "");
+  const [buildScript, setBuildScript] = useState(initial.build_script ?? "");
+  const [testScript, setTestScript] = useState(initial.test_script ?? "");
+  const [outputDirectory, setOutputDirectory] = useState(initial.output_directory);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [saveSuccess, setSaveSuccess] = useState(false);
+
+  const installOptions: Record<string, string[]> = {
+    npm: ["npm ci", "npm install"],
+    pnpm: ["pnpm install --frozen-lockfile", "pnpm install"],
+    yarn: ["yarn install --frozen-lockfile", "yarn install"],
+  };
+
+  async function handleSave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setSaveError("");
+    setSaveSuccess(false);
+    try {
+      await onSave({
+        install_command: installCommand || null,
+        build_script: buildScript || null,
+        test_script: testScript || null,
+        output_directory: outputDirectory,
+      });
+      setDirty(false);
+      setSaveSuccess(true);
+    } catch (reason) {
+      setSaveError(
+        reason instanceof Error ? reason.message : "Could not save this build plan.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSave}>
+      {packageManager && (
+        <div className="field">
+          <label className="field-label" htmlFor="cfg-install">
+            Install command
+            <span className="field-opt">{packageManager.toUpperCase()}</span>
+          </label>
+          <select
+            id="cfg-install"
+            className="select select-mono"
+            value={installCommand}
+            onChange={(e) => {
+              setInstallCommand(e.target.value);
+              setDirty(true);
+              setSaveSuccess(false);
+            }}
+          >
+            {(installOptions[packageManager] ?? []).map((cmd) => (
+              <option key={cmd} value={cmd}>
+                {cmd}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {scripts.length > 0 && (
+        <div className="field">
+          <label className="field-label" htmlFor="cfg-build-script">
+            Build script
+          </label>
+          <select
+            id="cfg-build-script"
+            className="select select-mono"
+            required={project.analysis?.framework !== "static-html"}
+            value={buildScript}
+            onChange={(e) => {
+              setBuildScript(e.target.value);
+              setDirty(true);
+              setSaveSuccess(false);
+            }}
+          >
+            <option value="">Select a script</option>
+            {scripts.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {scripts.length > 0 && (
+        <div className="field">
+          <label className="field-label" htmlFor="cfg-test-script">
+            Test script
+            <span className="field-opt">OPTIONAL</span>
+          </label>
+          <select
+            id="cfg-test-script"
+            className="select select-mono"
+            value={testScript}
+            onChange={(e) => {
+              setTestScript(e.target.value);
+              setDirty(true);
+              setSaveSuccess(false);
+            }}
+          >
+            <option value="">Skip tests</option>
+            {scripts.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div className="field">
+        <label className="field-label" htmlFor="cfg-output-dir">
+          Output directory
+          <span className="field-opt">RELATIVE PATH</span>
+        </label>
+        <input
+          id="cfg-output-dir"
+          className="input input-mono"
+          value={outputDirectory}
+          onChange={(e) => {
+            setOutputDirectory(e.target.value);
+            setDirty(true);
+            setSaveSuccess(false);
+          }}
+          required
+          maxLength={180}
+        />
+        <div className="hint">
+          Only detected package.json scripts and safe workspace-relative output paths are permitted.
+        </div>
+      </div>
+
+      {saveError && (
+        <div className="banner banner-error" role="alert">
+          {saveError}
+        </div>
+      )}
+      {saveSuccess && !dirty && (
+        <div className="banner banner-success" role="status">
+          Build plan saved and ready to run.
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+        <button
+          type="submit"
+          className="btn btn-secondary"
+          disabled={saving || !dirty}
+          style={{ flex: 1 }}
+        >
+          {saving ? "Saving…" : dirty ? "Save changes" : "Saved"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={dirty || saving || building}
+          onClick={onBuild}
+          style={{ flex: 1.4 }}
+        >
+          {building ? "Queuing…" : "Build project →"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function CloudflareDeployPanel({
+  buildId,
+  busy,
+  disabled,
+  onDeploy,
+}: {
+  buildId: string;
+  busy: boolean;
+  disabled: boolean;
+  onDeploy: (projectName: string, environment: DeploymentEnvironment) => void;
+}) {
+  const [siteName, setSiteName] = useState("");
+  const [environment, setEnvironment] = useState<DeploymentEnvironment>("production");
+  const id = useId();
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    onDeploy(siteName, environment);
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <div className="banner banner-info" style={{ marginBottom: 16 }}>
+        <span>
+          Deploying validated artifact from build{" "}
+          <code className="mono">#{buildId.slice(0, 8)}</code>
+        </span>
+      </div>
+
+      <div className="field">
+        <label className="field-label" htmlFor={`cf-site-${id}`}>
+          Cloudflare Pages site name
+          <span className="field-opt">LOWERCASE + HYPHENS</span>
+        </label>
+        <input
+          id={`cf-site-${id}`}
+          className="input input-mono"
+          value={siteName}
+          onChange={(e) => setSiteName(e.target.value)}
+          placeholder="e.g. my-portfolio-site"
+          pattern="[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?"
+          maxLength={58}
+          required
+        />
+        {siteName && (
+          <div className="hint mono">
+            Target:{" "}
+            {environment === "production"
+              ? `https://${siteName}.pages.dev`
+              : `https://deployai-preview.${siteName}.pages.dev`}
+          </div>
+        )}
+      </div>
+
+      <div className="field">
+        <span className="field-label">Environment</span>
+        <div className="seg-tabs" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+          <button
+            type="button"
+            className={`seg-tab ${environment === "production" ? "active" : ""}`}
+            onClick={() => setEnvironment("production")}
+            disabled={busy || disabled}
+          >
+            Production
+          </button>
+          <button
+            type="button"
+            className={`seg-tab ${environment === "preview" ? "active" : ""}`}
+            onClick={() => setEnvironment("preview")}
+            disabled={busy || disabled}
+          >
+            Preview (deployai-preview)
+          </button>
+        </div>
+        <div className="hint">
+          {environment === "production"
+            ? "Creates the Cloudflare Pages project if needed and publishes directly to its production URL."
+            : "Deploys a non-production preview to the deployai-preview branch."}
+        </div>
+      </div>
+
+      <button
+        type="submit"
+        className="btn btn-signal"
+        style={{ width: "100%", marginTop: 8 }}
+        disabled={busy || disabled}
+      >
+        {busy
+          ? "Queuing deployment…"
+          : disabled
+          ? "Deployment in progress…"
+          : environment === "production"
+          ? "Deploy to Production →"
+          : "Deploy Preview →"}
+      </button>
+    </form>
+  );
+}

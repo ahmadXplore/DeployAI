@@ -4,7 +4,10 @@ import { getNeonAuth, isManagedAuthEnabled } from "@/lib/auth/server";
 
 export async function proxy(request: NextRequest) {
   if (!isManagedAuthEnabled()) return NextResponse.next();
-  return getNeonAuth().middleware({ loginUrl: "/auth", publicRoutes: ["/auth"] })(request);
+  return getNeonAuth().middleware({
+    loginUrl: "/auth",
+    publicRoutes: ["/auth"],
+  })(request);
 }
 
 export const config = {

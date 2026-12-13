@@ -1,218 +1,438 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { apiFetch } from "@/lib/api";
+import { BuildsView } from "@/components/BuildsView";
+import { CreateProjectDrawer } from "@/components/CreateProjectDrawer";
+import { DeploymentsView } from "@/components/DeploymentsView";
+import { ProjectCard } from "@/components/ProjectCard";
+import { ProjectWorkbench } from "@/components/ProjectWorkbench";
+import { Sidebar } from "@/components/Sidebar";
+import { SystemStatusView } from "@/components/SystemStatusView";
+import { Topbar } from "@/components/Topbar";
+import { API_URL, apiFetch, readErrorDetail } from "@/lib/api";
 import { authClient } from "@/lib/auth/client";
+import type {
+  AIProvider,
+  AIStatus,
+  BuildConfig,
+  CloudflareStatus,
+  DeploymentEnvironment,
+  Project,
+  WorkerStatus,
+  WorkspaceView,
+} from "@/types/deployai";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 const managedAuthEnabled = process.env.NEXT_PUBLIC_DEPLOYAI_AUTH_MODE === "neon";
 
-type Analysis = {
-  framework: string;
-  supported: boolean;
-  package_manager: string | null;
-  install_command: string | null;
-  build_command: string | null;
-  output_directory: string;
-  confidence: number;
-  warnings: string[];
-  source_directory: string | null;
-  available_scripts: string[];
-};
-
-type BuildConfig = {
-  install_command: string | null;
-  build_script: string | null;
-  test_script: string | null;
-  output_directory: string;
-  updated_at?: string;
-};
-
-type BuildStage = {
-  name: string;
-  status: string;
-  log: string;
-  error: string | null;
-};
-
-type Deployment = {
-  id: string;
-  project_name: string;
-  branch: string;
-  status: string;
-  deployment_url: string | null;
-  error: string | null;
-  log: string;
-};
-
-type DeploymentEnvironment = "production" | "preview";
-
-type Build = {
-  id: string;
-  status: string;
-  current_stage: string | null;
-  error: string | null;
-  cancel_requested: boolean;
-  artifact_available: boolean;
-  artifact_url: string | null;
-  stages: BuildStage[];
-  deployments: Deployment[];
-};
-
-type AIProvider = "ollama" | "groq";
-type AIStatus = Record<AIProvider, { configured: boolean; model: string }>;
-
-type Project = {
-  id: string;
-  name: string;
-  created_at: string;
-  source_filename: string | null;
-  analysis: Analysis | null;
-  build_config: BuildConfig | null;
-  builds: Build[];
-};
-
-function prettyFramework(framework: string) {
-  return framework
-    .split("-")
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
+const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
+const IDLE_WARNING_MS = 60 * 1000;
+const LAST_ACTIVITY_KEY = "deployai:lastActivity";
+const LOGOUT_EVENT_KEY = "deployai:logoutEvent";
 
 export default function Home() {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [name, setName] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [githubRepository, setGitHubRepository] = useState("");
-  const [githubBranch, setGitHubBranch] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [activeView, setActiveView] = useState<WorkspaceView>("projects");
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "ready" | "failed" | "empty">("all");
+
+  const [authReady, setAuthReady] = useState(!managedAuthEnabled);
+  const [idleRemainingSec, setIdleRemainingSec] = useState<number | null>(null);
+
   const [error, setError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const [apiConnected, setApiConnected] = useState(false);
-  const [workerStatus, setWorkerStatus] = useState({ state: "offline", message: "Start the build worker." });
-  const [cloudflareStatus, setCloudflareStatus] = useState({ configured: false, message: "Cloudflare is not configured." });
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatus>({
+    state: "offline",
+    message: "Start the build worker.",
+  });
+  const [cloudflareStatus, setCloudflareStatus] = useState<CloudflareStatus>({
+    configured: false,
+    message: "Cloudflare is not configured.",
+  });
   const [aiStatus, setAIStatus] = useState<AIStatus>({
     ollama: { configured: true, model: "llama3.2" },
     groq: { configured: false, model: "llama-3.3-70b-versatile" },
   });
   const [aiProvider, setAIProvider] = useState<AIProvider>("ollama");
-  const [aiBusy, setAIBusy] = useState<string | null>(null);
+  const [aiBusyKey, setAIBusyKey] = useState<string | null>(null);
   const [aiResults, setAIResults] = useState<Record<string, string>>({});
   const [aiErrors, setAIErrors] = useState<Record<string, string>>({});
+
   const [buildingProject, setBuildingProject] = useState<string | null>(null);
   const [deployingBuild, setDeployingBuild] = useState<string | null>(null);
   const [downloadingBuild, setDownloadingBuild] = useState<string | null>(null);
+
   const [userEmail, setUserEmail] = useState("");
   const [signingOut, setSigningOut] = useState(false);
 
-  const refreshProjects = useCallback(async () => {
-    try {
-      const response = await apiFetch(`${API_URL}/api/v1/projects`, { cache: "no-store" });
-      if (!response.ok) throw new Error(`Could not load projects (${response.status}).`);
-      setProjects(await response.json());
-      setApiConnected(true);
-      const healthResponse = await fetch(`${API_URL}/health`, { cache: "no-store" });
-      if (healthResponse.ok) {
-        const health = await healthResponse.json();
-        setWorkerStatus(health.worker ?? { state: "offline", message: "Worker status is unavailable." });
-        setCloudflareStatus(health.cloudflare ?? { configured: false, message: "Cloudflare status is unavailable." });
-        setAIStatus(health.ai ?? {
-          ollama: { configured: true, model: "llama3.2" },
-          groq: { configured: false, model: "llama-3.3-70b-versatile" },
-        });
-      }
-      setError("");
-    } catch (reason) {
-      setApiConnected(false);
-      setError(reason instanceof Error ? reason.message : "The DeployAI API is unavailable.");
-    }
+  const lastActivityRef = useRef<number>(Date.now());
+  const loggingOutRef = useRef<boolean>(false);
+
+  const wipeSensitiveWorkspaceState = useCallback(() => {
+    setProjects([]);
+    setSelectedProjectId(null);
+    setDrawerOpen(false);
+    setAIResults({});
+    setAIErrors({});
+    setAIBusyKey(null);
+    setUserEmail("");
+    setIdleRemainingSec(null);
+    setError("");
   }, []);
 
-  useEffect(() => {
-    void refreshProjects();
-  }, [refreshProjects]);
+  const performLogout = useCallback(async () => {
+    if (!managedAuthEnabled || loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setSigningOut(true);
+    wipeSensitiveWorkspaceState();
 
-  useEffect(() => {
-    if (!managedAuthEnabled) return;
-    let active = true;
-    void authClient.getSession().then(({ data, error }) => {
-      if (!active) return;
-      if (error) {
-        setError(error.message || "Could not load your account.");
-        return;
+    try {
+      window.localStorage.removeItem(LAST_ACTIVITY_KEY);
+      window.localStorage.setItem(LOGOUT_EVENT_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage errors in restricted browser contexts.
+    }
+
+    try {
+      await authClient.signOut();
+    } catch {
+      // State is already cleared locally even if network sign-out fails.
+    } finally {
+      window.location.replace("/auth");
+    }
+  }, [wipeSensitiveWorkspaceState]);
+
+  const refreshProjects = useCallback(
+    async (manual = false) => {
+      if (manual) setRefreshing(true);
+      try {
+        const response = await apiFetch(`${API_URL}/api/v1/projects`, {
+          cache: "no-store",
+        });
+        if (response.status === 401 && managedAuthEnabled) {
+          await performLogout();
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(`Could not load projects (${response.status}).`);
+        }
+        const loaded: Project[] = await response.json();
+        setProjects(loaded);
+        setApiConnected(true);
+
+        const healthResponse = await fetch(`${API_URL}/health`, { cache: "no-store" });
+        if (healthResponse.ok) {
+          const health = await healthResponse.json();
+          setWorkerStatus(
+            health.worker ?? { state: "offline", message: "Worker status is unavailable." },
+          );
+          setCloudflareStatus(
+            health.cloudflare ?? {
+              configured: false,
+              message: "Cloudflare status is unavailable.",
+            },
+          );
+          setAIStatus(
+            health.ai ?? {
+              ollama: { configured: true, model: "llama3.2" },
+              groq: { configured: false, model: "llama-3.3-70b-versatile" },
+            },
+          );
+        }
+        setError("");
+      } catch (reason) {
+        const message =
+          reason instanceof Error ? reason.message : "The DeployAI API is unavailable.";
+        if (
+          managedAuthEnabled &&
+          message.toLowerCase().includes("session has expired")
+        ) {
+          await performLogout();
+          return;
+        }
+        setApiConnected(false);
+        setError(message);
+      } finally {
+        if (manual) setRefreshing(false);
       }
-      setUserEmail(data?.user?.email ?? "");
-    }).catch((reason: unknown) => {
-      if (active) setError(reason instanceof Error ? reason.message : "Could not load your account.");
-    });
+    },
+    [performLogout],
+  );
+
+  // Verify session and enforce idle expiry before loading workspace data.
+  useEffect(() => {
+    if (!managedAuthEnabled) {
+      void refreshProjects();
+      return;
+    }
+
+    let active = true;
+    void (async () => {
+      try {
+        const { data, error: sessionError } = await authClient.getSession();
+        if (!active) return;
+
+        if (sessionError || !data?.user) {
+          await performLogout();
+          return;
+        }
+
+        let storedActivity: number | null = null;
+        try {
+          const raw = window.localStorage.getItem(LAST_ACTIVITY_KEY);
+          if (raw) {
+            const parsed = Number(raw);
+            if (Number.isFinite(parsed)) storedActivity = parsed;
+          }
+        } catch {
+          storedActivity = null;
+        }
+
+        const now = Date.now();
+        if (storedActivity !== null && now - storedActivity >= IDLE_TIMEOUT_MS) {
+          await performLogout();
+          return;
+        }
+
+        lastActivityRef.current = now;
+        try {
+          window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+        } catch {
+          // Ignore storage errors.
+        }
+        setUserEmail(data.user.email ?? "");
+        setAuthReady(true);
+      } catch {
+        if (active) {
+          await performLogout();
+        }
+      }
+    })();
+
     return () => {
       active = false;
     };
-  }, []);
+  }, [performLogout, refreshProjects]);
 
   useEffect(() => {
-    if (!projects.some((project) => project.builds.some((build) =>
-      ["queued", "running"].includes(build.status)
-      || build.deployments.some((deployment) => ["queued", "running"].includes(deployment.status))
-    ))) return;
-    const timer = window.setInterval(() => void refreshProjects(), 2000);
-    return () => window.clearInterval(timer);
-  }, [projects, refreshProjects]);
+    if (!authReady) return;
+    if (managedAuthEnabled) {
+      void refreshProjects();
+    }
+  }, [authReady, refreshProjects]);
 
-  function chooseFile(event: ChangeEvent<HTMLInputElement>) {
-    setFile(event.target.files?.[0] ?? null);
-  }
+  // 20-minute idle auto-logout + cross-tab session isolation.
+  useEffect(() => {
+    if (!managedAuthEnabled || !authReady) return;
 
-  async function createProject(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      if (file && githubRepository.trim()) {
-        throw new Error("Choose either a ZIP file or a GitHub repository, not both.");
-      }
-      if (githubBranch.trim() && !githubRepository.trim()) {
-        throw new Error("Enter a GitHub repository URL before specifying a branch.");
-      }
-      if (githubRepository.trim()) {
-        const importResponse = await apiFetch(`${API_URL}/api/v1/projects/github`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name,
-            repository_url: githubRepository.trim(),
-            branch: githubBranch.trim() || null,
-          }),
-        });
-        if (!importResponse.ok) throw new Error(await responseMessage(importResponse));
-      } else {
-        const createResponse = await apiFetch(`${API_URL}/api/v1/projects`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name }),
-        });
-        if (!createResponse.ok) throw new Error(await responseMessage(createResponse));
-        const project: Project = await createResponse.json();
-        if (file) {
-          const uploadResponse = await apiFetch(
-            `${API_URL}/api/v1/projects/${project.id}/source?filename=${encodeURIComponent(file.name)}`,
-            { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
-          );
-          if (!uploadResponse.ok) throw new Error(await responseMessage(uploadResponse));
+    let lastStorageWrite = 0;
+
+    function recordActivity() {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      setIdleRemainingSec(null);
+      if (now - lastStorageWrite >= 5000) {
+        lastStorageWrite = now;
+        try {
+          window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+        } catch {
+          // Ignore storage errors.
         }
       }
-      setName("");
-      setFile(null);
-      setGitHubRepository("");
-      setGitHubBranch("");
-      const input = document.getElementById("project-zip") as HTMLInputElement | null;
-      if (input) input.value = "";
-      await refreshProjects();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Project creation failed.");
-    } finally {
-      setBusy(false);
     }
+
+    function checkIdleExpiry() {
+      let latest = lastActivityRef.current;
+      try {
+        const stored = Number(window.localStorage.getItem(LAST_ACTIVITY_KEY));
+        if (Number.isFinite(stored) && stored > latest) {
+          latest = stored;
+          lastActivityRef.current = stored;
+        }
+      } catch {
+        // Ignore storage errors.
+      }
+
+      const elapsed = Date.now() - latest;
+      if (elapsed >= IDLE_TIMEOUT_MS) {
+        void performLogout();
+        return;
+      }
+
+      const remaining = IDLE_TIMEOUT_MS - elapsed;
+      if (remaining <= IDLE_WARNING_MS) {
+        setIdleRemainingSec(Math.ceil(remaining / 1000));
+      } else {
+        setIdleRemainingSec(null);
+      }
+    }
+
+    const activityEvents: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "mousedown",
+      "keydown",
+      "scroll",
+      "touchstart",
+      "pointerdown",
+      "click",
+    ];
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, recordActivity, { passive: true });
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        checkIdleExpiry();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOGOUT_EVENT_KEY && event.newValue) {
+        wipeSensitiveWorkspaceState();
+        window.location.replace("/auth");
+      } else if (event.key === LAST_ACTIVITY_KEY && event.newValue) {
+        const ts = Number(event.newValue);
+        if (Number.isFinite(ts) && ts > lastActivityRef.current) {
+          lastActivityRef.current = ts;
+          setIdleRemainingSec(null);
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
+    const timer = window.setInterval(checkIdleExpiry, 5000);
+
+    return () => {
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, recordActivity);
+      }
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+      window.removeEventListener("storage", onStorage);
+      window.clearInterval(timer);
+    };
+  }, [authReady, performLogout, wipeSensitiveWorkspaceState]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    const hasLiveWork = projects.some((project) =>
+      project.builds.some(
+        (build) =>
+          ["queued", "running"].includes(build.status) ||
+          build.deployments.some((deployment) =>
+            ["queued", "running"].includes(deployment.status),
+          ),
+      ),
+    );
+    if (!hasLiveWork) return;
+    const timer = window.setInterval(() => void refreshProjects(), 2000);
+    return () => window.clearInterval(timer);
+  }, [authReady, projects, refreshProjects]);
+
+  const selectedProject = useMemo(
+    () => projects.find((project) => project.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
+
+  const metrics = useMemo(() => {
+    const activeBuilds = projects.reduce(
+      (sum, p) =>
+        sum + p.builds.filter((b) => ["queued", "running"].includes(b.status)).length,
+      0,
+    );
+    const totalDeployments = projects.reduce(
+      (sum, p) => sum + p.builds.reduce((dSum, b) => dSum + b.deployments.length, 0),
+      0,
+    );
+    const liveSites = projects.filter((p) =>
+      p.builds.some((b) =>
+        b.deployments.some((d) => d.status === "succeeded" && d.deployment_url),
+      ),
+    ).length;
+    const passedBuilds = projects.filter((p) => p.builds[0]?.status === "succeeded").length;
+    return { activeBuilds, totalDeployments, liveSites, passedBuilds };
+  }, [projects]);
+
+  const filteredProjects = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return projects.filter((project) => {
+      if (query) {
+        const matchesName = project.name.toLowerCase().includes(query);
+        const matchesFramework = (project.analysis?.framework ?? "")
+          .toLowerCase()
+          .includes(query);
+        const matchesFile = (project.source_filename ?? "").toLowerCase().includes(query);
+        if (!matchesName && !matchesFramework && !matchesFile) return false;
+      }
+
+      if (statusFilter === "ready") {
+        return Boolean(project.analysis?.supported);
+      }
+      if (statusFilter === "failed") {
+        return project.builds[0]?.status === "failed";
+      }
+      if (statusFilter === "empty") {
+        return !project.analysis;
+      }
+      return true;
+    });
+  }, [projects, searchQuery, statusFilter]);
+
+  async function createZipProject(name: string, file: File | null) {
+    const createResponse = await apiFetch(`${API_URL}/api/v1/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (!createResponse.ok) throw new Error(await readErrorDetail(createResponse));
+    const created: Project = await createResponse.json();
+    if (file) {
+      const uploadResponse = await apiFetch(
+        `${API_URL}/api/v1/projects/${created.id}/source?filename=${encodeURIComponent(file.name)}`,
+        { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
+      );
+      if (!uploadResponse.ok) throw new Error(await readErrorDetail(uploadResponse));
+    }
+    await refreshProjects();
+    setActiveView("projects");
+    setSelectedProjectId(created.id);
+  }
+
+  async function importGitHubProject(
+    name: string,
+    repositoryUrl: string,
+    branch: string,
+  ) {
+    const importResponse = await apiFetch(`${API_URL}/api/v1/projects/github`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        repository_url: repositoryUrl,
+        branch: branch || null,
+      }),
+    });
+    if (!importResponse.ok) throw new Error(await readErrorDetail(importResponse));
+    const created: Project = await importResponse.json();
+    await refreshProjects();
+    setActiveView("projects");
+    setSelectedProjectId(created.id);
+  }
+
+  async function uploadSource(projectId: string, file: File) {
+    const response = await apiFetch(
+      `${API_URL}/api/v1/projects/${projectId}/source?filename=${encodeURIComponent(file.name)}`,
+      { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
+    );
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    await refreshProjects();
   }
 
   async function saveBuildConfig(projectId: string, config: BuildConfig) {
@@ -221,7 +441,7 @@ export default function Home() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(config),
     });
-    if (!response.ok) throw new Error(await responseMessage(response));
+    if (!response.ok) throw new Error(await readErrorDetail(response));
     await refreshProjects();
   }
 
@@ -229,8 +449,10 @@ export default function Home() {
     setBuildingProject(projectId);
     setError("");
     try {
-      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/builds`, { method: "POST" });
-      if (!response.ok) throw new Error(await responseMessage(response));
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/builds`, {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
       await refreshProjects();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not queue the build.");
@@ -241,11 +463,34 @@ export default function Home() {
 
   async function cancelBuild(buildId: string) {
     try {
-      const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/cancel`, { method: "POST" });
-      if (!response.ok) throw new Error(await responseMessage(response));
+      const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/cancel`, {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
       await refreshProjects();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not cancel the build.");
+    }
+  }
+
+  async function downloadArtifact(buildId: string, artifactUrl: string) {
+    setDownloadingBuild(buildId);
+    setError("");
+    try {
+      const response = await apiFetch(`${API_URL}${artifactUrl}`);
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      const objectUrl = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `deployai-build-${buildId}.zip`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (reason) {
+      setError(
+        reason instanceof Error ? reason.message : "Could not download the build artifact.",
+      );
+    } finally {
+      setDownloadingBuild(null);
     }
   }
 
@@ -262,438 +507,340 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_name: projectName, environment }),
       });
-      if (!response.ok) throw new Error(await responseMessage(response));
+      if (!response.ok) throw new Error(await readErrorDetail(response));
       await refreshProjects();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not queue the Cloudflare deployment.");
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "Could not queue the Cloudflare deployment.",
+      );
     } finally {
       setDeployingBuild(null);
     }
   }
 
-  async function requestAI(key: string, path: string, resultField: "summary" | "diagnosis") {
-    setAIBusy(key);
-    setAIErrors((previous) => ({ ...previous, [key]: "" }));
+  async function requestAI(
+    key: string,
+    path: string,
+    resultField: "summary" | "diagnosis",
+  ) {
+    setAIBusyKey(key);
+    setAIErrors((prev) => ({ ...prev, [key]: "" }));
     try {
       const response = await apiFetch(`${API_URL}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider: aiProvider }),
       });
-      if (!response.ok) throw new Error(await responseMessage(response));
+      if (!response.ok) throw new Error(await readErrorDetail(response));
       const payload = await response.json();
-      setAIResults((previous) => ({ ...previous, [key]: payload[resultField] }));
+      setAIResults((prev) => ({ ...prev, [key]: payload[resultField] }));
     } catch (reason) {
-      setAIErrors((previous) => ({
-        ...previous,
+      setAIErrors((prev) => ({
+        ...prev,
         [key]: reason instanceof Error ? reason.message : "The AI request failed.",
       }));
     } finally {
-      setAIBusy(null);
+      setAIBusyKey(null);
     }
   }
 
-  async function downloadArtifact(buildId: string, artifactUrl: string) {
-    setDownloadingBuild(buildId);
-    setError("");
-    try {
-      const response = await apiFetch(`${API_URL}${artifactUrl}`);
-      if (!response.ok) throw new Error(await responseMessage(response));
-      const objectUrl = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = `deployai-build-${buildId}.zip`;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not download the build artifact.");
-    } finally {
-      setDownloadingBuild(null);
-    }
+  function handleNavigate(view: WorkspaceView) {
+    setActiveView(view);
+    setSelectedProjectId(null);
   }
 
-  async function signOut() {
-    setSigningOut(true);
-    setError("");
-    try {
-      const { error: signOutError } = await authClient.signOut();
-      if (signOutError) throw new Error(signOutError.message || "Could not sign out.");
-      window.location.assign("/auth");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not sign out.");
-      setSigningOut(false);
-    }
+  if (!authReady) {
+    return (
+      <main className="auth-form-pane" style={{ minHeight: "100vh", background: "var(--bg-canvas)" }}>
+        <div className="empty-state" style={{ maxWidth: 380 }}>
+          <h3>Verifying session…</h3>
+          <p style={{ marginBottom: 0 }}>Checking workspace authentication.</p>
+        </div>
+      </main>
+    );
   }
 
   return (
-    <main className="shell">
-      <aside className="sidebar">
-        <a className="brand" href="/">
-          <span className="brand-mark">D</span>
-          <span>deploy<span className="brand-light">ai</span></span>
-        </a>
-        <div className="workspace-label">WORKSPACE</div>
-        <button className="nav-item active"><span className="nav-icon">▦</span> Projects</button>
-        <button className="nav-item" disabled><span className="nav-icon">◷</span> Deployments</button>
-        <div className="sidebar-bottom">
-          <div className="local-badge"><span /> {managedAuthEnabled ? "Managed accounts" : "Local development"}</div>
-          <p>Early access<br />MVP foundation</p>
-        </div>
-      </aside>
+    <div className="app-shell">
+      <Sidebar
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        projectsCount={projects.length}
+        activeBuildsCount={metrics.activeBuilds}
+        deploymentsCount={metrics.totalDeployments}
+        apiConnected={apiConnected}
+        workerStatus={workerStatus}
+        managedAuthEnabled={managedAuthEnabled}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
 
-      <section className="main-panel">
-        <header className="topbar">
-          <div className="breadcrumb">Workspace <span>/</span> Projects</div>
-          <div className="topbar-right">
-            <span className={apiConnected ? "status-dot" : "status-dot offline"} />
-            {apiConnected ? "API connected" : "API unavailable"}
-            {managedAuthEnabled && <span className="account-controls">
-              <span className="account-email">{userEmail || "Account"}</span>
-              <button className="text-button" onClick={() => void signOut()} disabled={signingOut}>
-                {signingOut ? "Signing out…" : "Sign out"}
-              </button>
-            </span>}
-            <span className="worker-indicator" title={workerStatus.message}>
-              <span className={workerStatus.state === "ready" ? "status-dot" : "status-dot offline"} />
-              {workerStatus.state === "ready" ? "Worker ready" : workerStatus.state === "docker_unavailable" ? "Docker unavailable" : "Worker offline"}
-            </span>
-          </div>
-        </header>
-
-        <div className="content">
-          <div className="heading-row">
-            <div>
-              <div className="eyebrow">YOUR WORKSPACE</div>
-              <h1>Projects</h1>
-              <p className="subtitle">Bring your code. We’ll map the path to production.</p>
-            </div>
-            <div className="phase-pill"><span>PHASE 7</span> Accounts</div>
-          </div>
-
-          <section className="intro-card">
-            <div className="intro-icon">✳</div>
-            <div>
-              <h2>Start with a project</h2>
-              <p>Build supported static sites in Docker, then deploy validated artifacts to a Cloudflare Pages preview.</p>
-            </div>
-            <div className="intro-step"><strong>01</strong><span>Upload</span><i>→</i><strong>02</strong><span>Review</span><i>→</i><strong className="muted-step">03</strong><span className="muted-step">Deploy</span></div>
-          </section>
-
-          <div className="section-title-row">
-            <div><h2>All projects <span className="count">{projects.length}</span></h2><p>Your projects and latest analysis</p></div>
-            <button className="refresh-button" onClick={() => void refreshProjects()} aria-label="Refresh projects">↻</button>
-          </div>
-
-          {error && <div className="error-banner" role="alert">{error}</div>}
-          {!cloudflareStatus.configured && <div className="deployment-notice" title={cloudflareStatus.message}>{cloudflareStatus.message}</div>}
-          <div className="ai-toolbar">
-            <label htmlFor="ai-provider">AI provider</label>
-            <select id="ai-provider" value={aiProvider} onChange={(event) => setAIProvider(event.target.value as AIProvider)}>
-              <option value="ollama">Ollama · local</option>
-              <option value="groq" disabled={!aiStatus.groq.configured}>Groq · hosted{aiStatus.groq.configured ? "" : " (add API key)"}</option>
-            </select>
-            <span>{aiProvider === "groq"
-              ? "Groq receives framework/build metadata and classified error categories, not source code or raw logs."
-              : "Ollama runs locally; sanitized build logs stay on this computer."}</span>
-          </div>
-
-          <div className="project-grid">
-            <form className="new-project-card" onSubmit={createProject}>
-              <div className="new-card-icon">＋</div>
-              <h3>Create a project</h3>
-              <p>Name a project, then upload a ZIP or import a public GitHub repository.</p>
-              <label htmlFor="project-name">Project name</label>
-              <input id="project-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. My portfolio" maxLength={80} required />
-              <label htmlFor="project-zip">Source ZIP <span className="optional">OPTIONAL</span></label>
-              <input id="project-zip" type="file" accept=".zip,application/zip" onChange={chooseFile} />
-              {file && <div className="file-selected">↳ {file.name}</div>}
-              <label htmlFor="github-repository">Public GitHub repository <span className="optional">OPTIONAL</span></label>
-              <input
-                id="github-repository"
-                type="url"
-                value={githubRepository}
-                onChange={(event) => setGitHubRepository(event.target.value)}
-                placeholder="https://github.com/owner/repository"
-                maxLength={300}
-              />
-              <label htmlFor="github-branch">Branch <span className="optional">OPTIONAL · DEFAULT BRANCH IF BLANK</span></label>
-              <input
-                id="github-branch"
-                value={githubBranch}
-                onChange={(event) => setGitHubBranch(event.target.value)}
-                placeholder="main"
-                maxLength={200}
-              />
-              <button className="primary-button" disabled={busy}>{busy ? "Creating…" : githubRepository.trim() ? "Import & analyze" : file ? "Create & analyze" : "Create project"} <span>→</span></button>
-              <div className="upload-hint">Choose one source · Public repositories only · Max archive 20 MB · Build starts only when you click Build</div>
-            </form>
-
-            {projects.map((project) => (
-              <article className="project-card" key={project.id}>
-                <div className="project-card-top">
-                  <div className="project-icon">{project.name.charAt(0).toUpperCase()}</div>
-                  <span className={project.analysis?.supported ? "tag tag-ready" : project.analysis ? "tag tag-review" : "tag tag-draft"}>
-                    {project.analysis ? (project.analysis.supported ? "Ready to review" : "Unsupported") : "No source"}
-                  </span>
-                </div>
-                <h3>{project.name}</h3>
-                <div className="project-meta">{project.source_filename ?? "No ZIP uploaded"}<span>·</span>{new Date(project.created_at).toLocaleDateString()}</div>
-                {project.analysis && <div className="analysis-box">
-                  <div className="analysis-heading"><span>DETECTED PROJECT</span><span>{Math.round(project.analysis.confidence * 100)}% match</span></div>
-                  <strong>{prettyFramework(project.analysis.framework)}</strong>
-                  <div className="config-list">
-                    <div><span>Package manager</span><code>{project.analysis.package_manager ?? "—"}</code></div>
-                    <div><span>Install</span><code>{project.analysis.install_command ?? "No install needed"}</code></div>
-                    <div><span>Build</span><code>{project.analysis.build_command ?? "Static files"}</code></div>
-                    <div><span>Output</span><code>{project.analysis.output_directory}</code></div>
-                    {project.analysis.source_directory && <div><span>Source folder</span><code>{project.analysis.source_directory}</code></div>}
-                  </div>
-                  {project.analysis.warnings.length > 0 && <div className="warning-note">ⓘ {project.analysis.warnings[0]}</div>}
-                </div>}
-                {project.analysis && <div className="ai-actions">
-                  <button
-                    className="secondary-button"
-                    disabled={aiBusy !== null || !aiStatus[aiProvider].configured}
-                    onClick={() => void requestAI(`project-${project.id}`, `/api/v1/projects/${project.id}/ai/summary`, "summary")}
-                  >
-                    {aiBusy === `project-${project.id}` ? "Thinking…" : "AI project summary"}
-                  </button>
-                  {aiResults[`project-${project.id}`] && <div className="ai-result">{aiResults[`project-${project.id}`]}</div>}
-                  {aiErrors[`project-${project.id}`] && <div className="ai-error" role="alert">{aiErrors[`project-${project.id}`]}</div>}
-                </div>}
-                {project.analysis?.supported && project.build_config && <BuildSettings
-                  key={`${project.id}-${project.build_config.updated_at ?? ""}`}
-                  project={project}
-                  building={buildingProject === project.id}
-                  onSave={(config) => saveBuildConfig(project.id, config)}
-                  onBuild={() => void startBuild(project.id)}
-                />}
-                {project.builds.length > 0 && <div className="build-history">
-                  <div className="build-history-title">BUILD HISTORY</div>
-                  {project.builds.map((build) => (
-                  <section className="build-entry" key={build.id}>
-                    <div className="build-entry-heading">
-                      <span className={`tag ${build.status === "succeeded" ? "tag-ready" : build.status === "failed" ? "tag-failed" : build.status === "cancelled" ? "tag-draft" : "tag-review"}`}>{build.cancel_requested ? "cancelling" : build.status}{build.current_stage ? ` · ${build.current_stage.replaceAll("_", " ")}` : ""}</span>
-                      {build.status === "running" && !build.cancel_requested && <button className="text-button" onClick={() => void cancelBuild(build.id)}>Cancel</button>}
-                      {build.artifact_available && build.artifact_url && <button
-                        className="text-button"
-                        onClick={() => void downloadArtifact(build.id, build.artifact_url!)}
-                        disabled={downloadingBuild === build.id}
-                      >
-                        {downloadingBuild === build.id ? "Preparing download…" : "Download artifact"}
-                      </button>}
-                    </div>
-                    {build.error && <div className="build-error">{build.error}</div>}
-                    {build.status === "failed" && <div className="ai-actions">
-                      <button
-                        className="secondary-button"
-                        disabled={aiBusy !== null || !aiStatus[aiProvider].configured}
-                        onClick={() => void requestAI(`build-${build.id}`, `/api/v1/builds/${build.id}/ai/diagnosis`, "diagnosis")}
-                      >
-                        {aiBusy === `build-${build.id}` ? "Analyzing…" : "AI failure diagnosis"}
-                      </button>
-                      {aiResults[`build-${build.id}`] && <div className="ai-result">{aiResults[`build-${build.id}`]}</div>}
-                      {aiErrors[`build-${build.id}`] && <div className="ai-error" role="alert">{aiErrors[`build-${build.id}`]}</div>}
-                    </div>}
-                    {build.status === "succeeded" && build.artifact_available && cloudflareStatus.configured && <CloudflareDeployForm
-                      buildId={build.id}
-                      busy={deployingBuild === build.id}
-                      disabled={build.deployments.some((deployment) => ["queued", "running"].includes(deployment.status))}
-                      onDeploy={(projectName, environment) =>
-                        void startDeployment(build.id, projectName, environment)
-                      }
-                    />}
-                    {build.deployments.length > 0 && <div className="deployment-history">
-                      {build.deployments.map((deployment) => (
-                        <div className="deployment-entry" key={deployment.id}>
-                          <div className="deployment-entry-heading">
-                            <span className={`tag ${deployment.status === "succeeded" ? "tag-ready" : deployment.status === "failed" ? "tag-failed" : "tag-review"}`}>
-                              {deployment.status} · {deployment.branch === "production" ? "production" : "preview"} · {deployment.project_name}
-                            </span>
-                            {deployment.deployment_url && <a className="text-button" href={deployment.deployment_url} target="_blank" rel="noreferrer">
-                              {deployment.branch === "production" ? "Open live site" : "Open preview"}
-                            </a>}
-                          </div>
-                          {deployment.error && <div className="build-error">{deployment.error}</div>}
-                          {deployment.log && <details className="deployment-log">
-                            <summary>Deployment log · {deployment.branch}</summary>
-                            <pre>{deployment.log}</pre>
-                          </details>}
-                        </div>
-                      ))}
-                    </div>}
-                    {build.stages.length > 0 && <details className="stage-details">
-                      <summary>{build.stages.length} pipeline stages · {build.id.slice(0, 8)}</summary>
-                      <div className="stage-list">
-                        {build.stages.map((stage) => <details className="stage-item" key={stage.name}>
-                          <summary><span>{stage.name.replaceAll("_", " ")}</span><span className={`stage-status stage-${stage.status}`}>{stage.status}</span></summary>
-                          {stage.error && <p className="build-error">{stage.error}</p>}
-                          {stage.log && <pre>{stage.log}</pre>}
-                        </details>)}
-                      </div>
-                    </details>}
-                  </section>
-                  ))}
-                </div>}
-                <div className="card-footer"><span>Project ID <code>{project.id.slice(0, 8)}</code></span><span>{project.builds.some((build) => build.deployments.length > 0) ? "Cloudflare Pages" : "Local build"}</span></div>
-              </article>
-            ))}
-          </div>
-
-          {projects.length === 0 && !error && <div className="empty-note">Your projects will appear here after you create one.</div>}
-
-          <footer className="safety-note"><span>♢</span><p><strong>Build safety still matters.</strong> Build scripts run in disposable Docker containers with resource limits and no host credentials. Cloudflare and Groq credentials stay in the API environment and are never sent to the browser or build container. Builds require outbound network access. Authentication and project ownership do not make public builds safe; stronger worker isolation, resource and egress controls, abuse limits, and a security review are still required before public multi-user use.</p></footer>
-        </div>
-      </section>
-    </main>
-  );
-}
-
-function CloudflareDeployForm({
-  buildId,
-  busy,
-  disabled,
-  onDeploy,
-}: {
-  buildId: string;
-  busy: boolean;
-  disabled: boolean;
-  onDeploy: (projectName: string, environment: DeploymentEnvironment) => void;
-}) {
-  const [projectName, setProjectName] = useState("");
-  const [environment, setEnvironment] = useState<DeploymentEnvironment>("production");
-  const fieldId = useId();
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    onDeploy(projectName, environment);
-  }
-
-  return (
-    <form className="deploy-form" onSubmit={submit}>
-      <label htmlFor={`cloudflare-pages-project-${fieldId}-${buildId}`}>Cloudflare Pages site name</label>
-      <div className="deploy-form-row">
-        <input
-          id={`cloudflare-pages-project-${fieldId}-${buildId}`}
-          value={projectName}
-          onChange={(event) => setProjectName(event.target.value)}
-          placeholder="e.g. my-site"
-          pattern="[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?"
-          maxLength={58}
-          required
+      <div className="workspace">
+        <Topbar
+          activeView={activeView}
+          selectedProject={selectedProject}
+          onClearProject={() => setSelectedProjectId(null)}
+          onSelectView={handleNavigate}
+          apiConnected={apiConnected}
+          workerStatus={workerStatus}
+          aiProvider={aiProvider}
+          aiStatus={aiStatus}
+          onChangeAIProvider={setAIProvider}
+          managedAuthEnabled={managedAuthEnabled}
+          userEmail={userEmail}
+          signingOut={signingOut}
+          onSignOut={() => void performLogout()}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
-        <select
-          aria-label="Deployment environment"
-          value={environment}
-          onChange={(event) =>
-            setEnvironment(event.target.value === "preview" ? "preview" : "production")
-          }
-          disabled={busy || disabled}
-        >
-          <option value="production">Production</option>
-          <option value="preview">Preview</option>
-        </select>
-        <button className="secondary-button" type="submit" disabled={busy || disabled}>
-          {busy ? "Queuing…" : disabled ? "Deployment running…" : environment === "production" ? "Deploy website" : "Deploy preview"}
-        </button>
+
+        <main className="page-body">
+          {idleRemainingSec !== null && managedAuthEnabled && (
+            <div className="banner banner-info" role="status">
+              <span>
+                Inactivity lock: your session will automatically sign out in{" "}
+                <strong className="tabular">{idleRemainingSec}s</strong>.
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const now = Date.now();
+                  lastActivityRef.current = now;
+                  setIdleRemainingSec(null);
+                  try {
+                    window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+                  } catch {
+                    // Ignore storage errors.
+                  }
+                }}
+              >
+                Stay signed in
+              </button>
+            </div>
+          )}
+
+          {error && (
+            <div className="banner banner-error" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void refreshProjects(true)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {selectedProject ? (
+            <ProjectWorkbench
+              project={selectedProject}
+              cloudflareStatus={cloudflareStatus}
+              aiProvider={aiProvider}
+              aiStatus={aiStatus}
+              aiBusyKey={aiBusyKey}
+              aiResults={aiResults}
+              aiErrors={aiErrors}
+              buildingProject={buildingProject}
+              deployingBuild={deployingBuild}
+              downloadingBuild={downloadingBuild}
+              onBack={() => setSelectedProjectId(null)}
+              onUploadSource={uploadSource}
+              onSaveConfig={saveBuildConfig}
+              onStartBuild={startBuild}
+              onCancelBuild={cancelBuild}
+              onDownloadArtifact={downloadArtifact}
+              onStartDeployment={startDeployment}
+              onRequestSummary={(id) =>
+                void requestAI(
+                  `project-${id}`,
+                  `/api/v1/projects/${id}/ai/summary`,
+                  "summary",
+                )
+              }
+              onRequestDiagnosis={(id) =>
+                void requestAI(
+                  `build-${id}`,
+                  `/api/v1/builds/${id}/ai/diagnosis`,
+                  "diagnosis",
+                )
+              }
+            />
+          ) : activeView === "projects" ? (
+            <div className="animate-in">
+              <div className="page-head">
+                <div>
+                  <div className="eyebrow">Control Plane</div>
+                  <h1 className="page-title">Projects</h1>
+                  <p className="page-sub">
+                    Upload archives or import public GitHub repos, review deterministic build plans, and ship to Cloudflare Pages.
+                  </p>
+                </div>
+
+                <div className="page-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-icon"
+                    onClick={() => void refreshProjects(true)}
+                    aria-label="Refresh projects"
+                    title="Refresh workspace"
+                  >
+                    <svg
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      className={refreshing ? "spin" : ""}
+                    >
+                      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                      <polyline points="21 3 21 9 15 9" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setDrawerOpen(true)}
+                  >
+                    + New project
+                  </button>
+                </div>
+              </div>
+
+              <div className="stats-strip">
+                <div className="stat-card">
+                  <div className="stat-label">Total Projects</div>
+                  <div className="stat-value tabular">{projects.length}</div>
+                  <div className="stat-note">Workspace repositories</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Latest Builds Passed</div>
+                  <div className="stat-value tabular">{metrics.passedBuilds}</div>
+                  <div className="stat-note">Verified artifacts ready</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Active Pipelines</div>
+                  <div className="stat-value tabular">{metrics.activeBuilds}</div>
+                  <div className="stat-note">Queued or running now</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Live Edge Sites</div>
+                  <div className="stat-value tabular">{metrics.liveSites}</div>
+                  <div className="stat-note">Published to *.pages.dev</div>
+                </div>
+              </div>
+
+              <div className="filter-bar">
+                <div className="search-box">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <input
+                    type="search"
+                    placeholder="Filter projects by name, framework, or file…"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    aria-label="Filter projects"
+                  />
+                </div>
+
+                <div className="seg-tabs" role="tablist" aria-label="Filter projects by status">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["ready", "Supported"],
+                      ["failed", "Failed"],
+                      ["empty", "No source"],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className={`seg-tab ${statusFilter === value ? "active" : ""}`}
+                      onClick={() => setStatusFilter(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredProjects.length > 0 ? (
+                <div className="projects-grid">
+                  {filteredProjects.map((project, index) => (
+                    <ProjectCard
+                      key={project.id}
+                      project={project}
+                      index={index}
+                      onOpen={(id) => setSelectedProjectId(id)}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="empty-state">
+                  <h3>
+                    {projects.length === 0
+                      ? "Create your first DeployAI project"
+                      : "No projects match this filter"}
+                  </h3>
+                  <p>
+                    {projects.length === 0
+                      ? "Upload a ZIP archive or import a public GitHub repository to analyze its framework and run an isolated build."
+                      : "Try clearing your search query or switching the status filter."}
+                  </p>
+                  {projects.length === 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-signal"
+                      onClick={() => setDrawerOpen(true)}
+                    >
+                      + New project
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : activeView === "builds" ? (
+            <BuildsView
+              projects={projects}
+              onOpenProject={(id) => {
+                setActiveView("projects");
+                setSelectedProjectId(id);
+              }}
+            />
+          ) : activeView === "deployments" ? (
+            <DeploymentsView
+              projects={projects}
+              cloudflareStatus={cloudflareStatus}
+              onOpenProject={(id) => {
+                setActiveView("projects");
+                setSelectedProjectId(id);
+              }}
+            />
+          ) : (
+            <SystemStatusView
+              apiConnected={apiConnected}
+              workerStatus={workerStatus}
+              cloudflareStatus={cloudflareStatus}
+              aiStatus={aiStatus}
+              aiProvider={aiProvider}
+              onChangeAIProvider={setAIProvider}
+              managedAuthEnabled={managedAuthEnabled}
+            />
+          )}
+        </main>
       </div>
-      <div className="upload-hint">
-        {environment === "production"
-          ? "Creates the Pages project if needed and publishes its production URL."
-          : "Publishes a preview to the deployai-preview branch of an existing Pages project."}
-      </div>
-    </form>
-  );
-}
 
-async function responseMessage(response: Response) {
-  const payload = await response.json().catch(() => null);
-  return typeof payload?.detail === "string" ? payload.detail : `Request failed (${response.status}).`;
-}
-
-function BuildSettings({
-  project,
-  building,
-  onSave,
-  onBuild,
-}: {
-  project: Project;
-  building: boolean;
-  onSave: (config: BuildConfig) => Promise<void>;
-  onBuild: () => void;
-}) {
-  const initial = project.build_config!;
-  const scripts = project.analysis?.available_scripts ?? [];
-  const [installCommand, setInstallCommand] = useState(initial.install_command ?? "");
-  const [buildScript, setBuildScript] = useState(initial.build_script ?? "");
-  const [testScript, setTestScript] = useState(initial.test_script ?? "");
-  const [outputDirectory, setOutputDirectory] = useState(initial.output_directory);
-  const [saved, setSaved] = useState(true);
-  const [savingNow, setSavingNow] = useState(false);
-  const [saveError, setSaveError] = useState("");
-
-  const installCommands: Record<string, string[]> = {
-    npm: ["npm ci", "npm install"],
-    pnpm: ["pnpm install --frozen-lockfile", "pnpm install"],
-    yarn: ["yarn install --frozen-lockfile", "yarn install"],
-  };
-  const packageManager = project.analysis?.package_manager;
-
-  function markChanged(update: () => void) {
-    update();
-    setSaved(false);
-  }
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSavingNow(true);
-    setSaveError("");
-    try {
-      await onSave({
-        install_command: installCommand || null,
-        build_script: buildScript || null,
-        test_script: testScript || null,
-        output_directory: outputDirectory,
-      });
-      setSaved(true);
-    } catch (reason) {
-      setSaveError(reason instanceof Error ? reason.message : "Could not save this build plan.");
-    } finally {
-      setSavingNow(false);
-    }
-  }
-
-  return (
-    <div className="build-settings">
-      <div className="build-settings-title">REVIEW BUILD PLAN</div>
-      <form onSubmit={submit}>
-        {packageManager && <label>Install command
-          <select value={installCommand} onChange={(event) => markChanged(() => setInstallCommand(event.target.value))}>
-            {(installCommands[packageManager] ?? []).map((command) => <option key={command} value={command}>{command}</option>)}
-          </select>
-        </label>}
-        {scripts.length > 0 && <label>Build script
-          <select value={buildScript} required={project.analysis?.framework !== "static-html"} onChange={(event) => markChanged(() => setBuildScript(event.target.value))}>
-            <option value="">Select a script</option>
-            {scripts.map((script) => <option key={script} value={script}>{script}</option>)}
-          </select>
-        </label>}
-        {scripts.length > 0 && <label>Test script <span className="optional">OPTIONAL</span>
-          <select value={testScript} onChange={(event) => markChanged(() => setTestScript(event.target.value))}>
-            <option value="">Skip tests</option>
-            {scripts.map((script) => <option key={script} value={script}>{script}</option>)}
-          </select>
-        </label>}
-        <label>Output directory
-          <input value={outputDirectory} onChange={(event) => markChanged(() => setOutputDirectory(event.target.value))} required maxLength={180} />
-        </label>
-        {saveError && <div className="build-error" role="alert">{saveError}</div>}
-        <div className="build-actions">
-          <button className="secondary-button" type="submit" disabled={savingNow || saved}>{savingNow ? "Saving…" : "Save plan"}</button>
-          <button className="primary-button" type="button" disabled={!saved || savingNow || building} onClick={onBuild}>{building ? "Queuing…" : "Build project"} <span>→</span></button>
-        </div>
-      </form>
-      <div className="upload-hint">Only detected scripts and safe relative output paths are accepted.</div>
+      <CreateProjectDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        onCreateZip={createZipProject}
+        onImportGitHub={importGitHubProject}
+      />
     </div>
   );
 }
