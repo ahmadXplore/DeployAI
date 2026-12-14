@@ -16,7 +16,7 @@ from typing import Any
 
 from .analyzer import ArchiveValidationError, analyze_zip
 from .build_files import MAX_LOG_BYTES, create_artifact, extract_project, sanitize_log
-from .cloudflare import DeploymentFailure, deploy_artifact
+from .cloudflare import DeploymentFailure, deploy_artifact, verify_deployment_url
 from .storage import ARTIFACTS_DIR, WORKSPACES_DIR, connect, initialize, utc_now
 
 
@@ -645,14 +645,30 @@ def _run_deployment(deployment: Mapping[str, Any]) -> None:
             heartbeat=heartbeat,
             environment="production" if row["branch"] == "production" else "preview",
         )
+        verification = verify_deployment_url(url)
+        verified_at = utc_now() if verification["verification_status"] == "verified" else None
         with connect() as connection:
             connection.execute(
                 """
                 UPDATE deployments
-                SET status = 'succeeded', finished_at = ?, deployment_url = ?, log_text = ?
+                SET status = 'succeeded',
+                    finished_at = ?,
+                    deployment_url = ?,
+                    log_text = ?,
+                    verification_status = ?,
+                    http_status = ?,
+                    verified_at = ?
                 WHERE id = ?
                 """,
-                (utc_now(), url, sanitize_log(log_text), deployment_id),
+                (
+                    utc_now(),
+                    url,
+                    sanitize_log(log_text),
+                    verification["verification_status"],
+                    verification["http_status"],
+                    verified_at,
+                    deployment_id,
+                ),
             )
     except DeploymentFailure as exc:
         with connect() as connection:

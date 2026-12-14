@@ -193,6 +193,57 @@ class CloudflareDeploymentTests(unittest.TestCase):
         self.assertNotIn(token, raised.exception.log)
         self.assertIn("[REDACTED_CLOUDFLARE_API_TOKEN]", raised.exception.log)
 
+    def test_validates_custom_domain_hostnames_strictly(self) -> None:
+        self.assertEqual(cloudflare.validate_hostname("App.Example.COM."), "app.example.com")
+        for invalid in ("https://app.example.com", "127.0.0.1", "*.example.com", "localhost", "a/b.com"):
+            with self.subTest(invalid=invalid), self.assertRaises(cloudflare.DeploymentFailure):
+                cloudflare.validate_hostname(invalid)
+
+    def test_verifies_live_deployment_url_status(self) -> None:
+        class OkResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch.object(cloudflare.urllib.request, "urlopen", return_value=OkResponse()):
+            ok = cloudflare.verify_deployment_url("https://my-site.pages.dev")
+        self.assertEqual(ok["verification_status"], "verified")
+        self.assertEqual(ok["http_status"], 200)
+
+        err = cloudflare.urllib.error.HTTPError("https://my-site.pages.dev", 404, "Not Found", {}, None)
+        with patch.object(cloudflare.urllib.request, "urlopen", side_effect=err):
+            bad = cloudflare.verify_deployment_url("https://my-site.pages.dev")
+        self.assertEqual(bad["verification_status"], "failed")
+        self.assertEqual(bad["http_status"], 404)
+
+    def test_pages_domain_lifecycle_normalizes_dns_records(self) -> None:
+        raw_pending = {
+            "status": "pending",
+            "ssl_status": "initializing",
+            "validation_data": {
+                "method": "txt",
+                "txt_name": "_cf-custom-hostname.app.example.com",
+                "txt_value": "verify-token-123",
+            },
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {"DEPLOYAI_CLOUDFLARE_API_TOKEN": "token", "DEPLOYAI_CLOUDFLARE_ACCOUNT_ID": "a" * 32},
+                clear=True,
+            ),
+            patch.object(cloudflare, "_ensure_pages_project", return_value=("main", "https://my-site.pages.dev")),
+            patch.object(cloudflare, "_pages_domain_request", return_value=raw_pending),
+        ):
+            added = cloudflare.add_pages_domain("my-site", "app.example.com")
+        self.assertEqual(added["cname_target"], "my-site.pages.dev")
+        self.assertEqual(added["verification_status"], "pending")
+        self.assertEqual(added["verification_data"]["txt_value"], "verify-token-123")
+
 
 if __name__ == "__main__":
     unittest.main()

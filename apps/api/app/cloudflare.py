@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Callable
+from typing import Callable, Protocol
 from urllib.parse import urlparse
 
 from .analyzer import WINDOWS_INVALID_CHARS, WINDOWS_RESERVED_NAMES
@@ -28,6 +28,12 @@ PAGES_API_TIMEOUT_SECONDS = 30
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$")
 ACCOUNT_ID_PATTERN = re.compile(r"^[a-fA-F0-9]{32}$")
 PAGES_URL_PATTERN = re.compile(r"https://[a-zA-Z0-9.-]+\.pages\.dev\b")
+HOSTNAME_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+IPV4_PATTERN = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+VERIFY_TIMEOUT_SECONDS = 10
+VERIFY_MAX_ATTEMPTS = 2
 
 
 class DeploymentFailure(Exception):
@@ -62,6 +68,33 @@ def validate_project_name(project_name: str) -> str:
             "Enter a Cloudflare Pages project name using lowercase letters, numbers, and hyphens."
         )
     return project_name
+
+
+def validate_hostname(hostname: str) -> str:
+    cleaned = hostname.strip().lower().rstrip(".")
+    if (
+        not cleaned
+        or len(cleaned) > 253
+        or not HOSTNAME_PATTERN.fullmatch(cleaned)
+        or IPV4_PATTERN.fullmatch(cleaned)
+        or cleaned.endswith((".local", ".internal", ".localhost"))
+    ):
+        raise DeploymentFailure(
+            "Enter a valid custom domain hostname (for example, app.example.com) without http:// or paths."
+        )
+    return cleaned
+
+
+def cloudflare_api_credentials() -> tuple[str, str]:
+    token = os.environ.get("DEPLOYAI_CLOUDFLARE_API_TOKEN", "").strip()
+    account_id = os.environ.get("DEPLOYAI_CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not token or not account_id:
+        raise DeploymentFailure(
+            "Set the Cloudflare Pages API token and account ID in the API and worker environments."
+        )
+    if not ACCOUNT_ID_PATTERN.fullmatch(account_id):
+        raise DeploymentFailure("The Cloudflare account ID must be 32 hexadecimal characters.")
+    return account_id, token
 
 
 def _wrangler_entrypoint(executable: str) -> list[str]:
@@ -405,3 +438,247 @@ def _run_wrangler(
             sanitize_log(text),
         )
     return process.returncode or 0, sanitize_log(text)
+
+
+def verify_deployment_url(url: str) -> dict:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return {
+            "verification_status": "failed",
+            "http_status": None,
+            "error": "Invalid deployment URL scheme or hostname.",
+        }
+
+    last_error = "Health verification failed."
+    for attempt in range(VERIFY_MAX_ATTEMPTS):
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "DeployAI-Verifier/0.3"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=VERIFY_TIMEOUT_SECONDS) as response:
+                status_code = getattr(response, "status", 200)
+                if 200 <= status_code < 400:
+                    return {
+                        "verification_status": "verified",
+                        "http_status": status_code,
+                        "error": None,
+                    }
+                last_error = f"Site returned HTTP {status_code}."
+        except urllib.error.HTTPError as exc:
+            last_error = f"Site returned HTTP {exc.code}."
+            if exc.code < 500:
+                return {
+                    "verification_status": "failed",
+                    "http_status": exc.code,
+                    "error": last_error,
+                }
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = f"Could not reach deployed site: {exc}"
+        if attempt + 1 < VERIFY_MAX_ATTEMPTS:
+            time.sleep(1)
+
+    return {
+        "verification_status": "failed",
+        "http_status": None,
+        "error": sanitize_log(last_error)[:300],
+    }
+
+
+def _pages_domain_request(
+    method: str,
+    project_name: str,
+    account_id: str,
+    token: str,
+    hostname: str | None = None,
+    payload: dict | None = None,
+) -> dict | None:
+    encoded_project = urllib.parse.quote(project_name, safe="")
+    base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/pages/projects/{encoded_project}/domains"
+    if hostname and method in {"GET", "DELETE"}:
+        url = f"{base}/{urllib.parse.quote(hostname, safe='')}"
+    else:
+        url = base
+
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "DeployAI/0.3",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PAGES_API_TIMEOUT_SECONDS) as response:
+            response_body = response.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and method in {"GET", "DELETE"}:
+            return None
+        detail = ""
+        try:
+            err_body = json.loads(exc.read(64 * 1024))
+            errors = err_body.get("errors") if isinstance(err_body, dict) else None
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                detail = str(errors[0].get("message") or "")
+        except Exception:
+            detail = ""
+        message = f"Cloudflare Pages domain request failed (HTTP {exc.code})."
+        if detail:
+            message = f"{message} {sanitize_log(detail)[:200]}"
+        raise DeploymentFailure(message) from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise DeploymentFailure("Could not reach the Cloudflare Pages domain API.") from None
+
+    if len(response_body) > 1024 * 1024:
+        raise DeploymentFailure("Cloudflare returned an oversized domain response.")
+    if not response_body:
+        return {}
+    try:
+        result = json.loads(response_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise DeploymentFailure("Cloudflare returned an invalid domain response.") from None
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise DeploymentFailure("Cloudflare rejected the Pages domain request.")
+    domain = result.get("result")
+    return domain if isinstance(domain, dict) else {}
+
+
+def _normalize_domain_record(project_name: str, hostname: str, raw: dict) -> dict:
+    provider_status = str(raw.get("status") or "pending").lower()
+    verification_data = raw.get("verification_data")
+    if not isinstance(verification_data, dict):
+        verification_data = {}
+    validation_data = raw.get("validation_data")
+    if not isinstance(validation_data, dict):
+        validation_data = {}
+
+    ssl_status = str(raw.get("ssl_status") or raw.get("certificate_authority") or provider_status).lower()
+    if provider_status == "active":
+        verification_status = "active"
+        ssl_status = "active"
+        verification_error = None
+    elif verification_data.get("error_message"):
+        verification_status = "failed"
+        verification_error = str(verification_data.get("error_message"))[:300]
+    else:
+        verification_status = "pending"
+        verification_error = None
+
+    records = {
+        "cname_target": f"{project_name}.pages.dev",
+        "validation_method": validation_data.get("method"),
+        "txt_name": validation_data.get("txt_name"),
+        "txt_value": validation_data.get("txt_value"),
+    }
+    return {
+        "pages_project_name": project_name,
+        "hostname": hostname,
+        "cname_target": f"{project_name}.pages.dev",
+        "provider_status": provider_status,
+        "verification_status": verification_status,
+        "ssl_status": ssl_status,
+        "verification_data": records,
+        "verification_error": verification_error,
+    }
+
+
+def add_pages_domain(project_name: str, hostname: str) -> dict:
+    validated_project = validate_project_name(project_name)
+    validated_host = validate_hostname(hostname)
+    account_id, token = cloudflare_api_credentials()
+    _ensure_pages_project(validated_project, account_id, token)
+    raw = _pages_domain_request(
+        "POST",
+        validated_project,
+        account_id,
+        token,
+        payload={"name": validated_host},
+    )
+    return _normalize_domain_record(validated_project, validated_host, raw or {})
+
+
+def get_pages_domain(project_name: str, hostname: str) -> dict:
+    validated_project = validate_project_name(project_name)
+    validated_host = validate_hostname(hostname)
+    account_id, token = cloudflare_api_credentials()
+    raw = _pages_domain_request(
+        "GET",
+        validated_project,
+        account_id,
+        token,
+        hostname=validated_host,
+    )
+    if raw is None:
+        raise DeploymentFailure(
+            f"Domain '{validated_host}' is not registered on Cloudflare Pages project '{validated_project}'."
+        )
+    return _normalize_domain_record(validated_project, validated_host, raw)
+
+
+def remove_pages_domain(project_name: str, hostname: str) -> None:
+    validated_project = validate_project_name(project_name)
+    validated_host = validate_hostname(hostname)
+    account_id, token = cloudflare_api_credentials()
+    _pages_domain_request(
+        "DELETE",
+        validated_project,
+        account_id,
+        token,
+        hostname=validated_host,
+    )
+
+
+class DeploymentProvider(Protocol):
+    def deploy(
+        self,
+        artifact_path: Path,
+        project_name: str,
+        build_id: str,
+        heartbeat: Callable[[], None] | None = None,
+        environment: str = PREVIEW_ENVIRONMENT,
+    ) -> tuple[str, str]: ...
+
+    def verify_url(self, url: str) -> dict: ...
+
+    def add_domain(self, project_name: str, hostname: str) -> dict: ...
+
+    def get_domain(self, project_name: str, hostname: str) -> dict: ...
+
+    def remove_domain(self, project_name: str, hostname: str) -> None: ...
+
+
+class CloudflarePagesProvider:
+    def deploy(
+        self,
+        artifact_path: Path,
+        project_name: str,
+        build_id: str,
+        heartbeat: Callable[[], None] | None = None,
+        environment: str = PREVIEW_ENVIRONMENT,
+    ) -> tuple[str, str]:
+        return deploy_artifact(
+            artifact_path,
+            project_name,
+            build_id,
+            heartbeat=heartbeat,
+            environment=environment,
+        )
+
+    def verify_url(self, url: str) -> dict:
+        return verify_deployment_url(url)
+
+    def add_domain(self, project_name: str, hostname: str) -> dict:
+        return add_pages_domain(project_name, hostname)
+
+    def get_domain(self, project_name: str, hostname: str) -> dict:
+        return get_pages_domain(project_name, hostname)
+
+    def remove_domain(self, project_name: str, hostname: str) -> None:
+        remove_pages_domain(project_name, hostname)
+
+
+default_provider: DeploymentProvider = CloudflarePagesProvider()

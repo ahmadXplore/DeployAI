@@ -15,6 +15,7 @@ import { authClient } from "@/lib/auth/client";
 import type {
   AIProvider,
   AIStatus,
+  AuditEvent,
   BuildConfig,
   CloudflareStatus,
   DeploymentEnvironment,
@@ -32,6 +33,7 @@ const LOGOUT_EVENT_KEY = "deployai:logoutEvent";
 
 export default function Home() {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [activeView, setActiveView] = useState<WorkspaceView>("projects");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -65,6 +67,7 @@ export default function Home() {
 
   const [buildingProject, setBuildingProject] = useState<string | null>(null);
   const [deployingBuild, setDeployingBuild] = useState<string | null>(null);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
   const [downloadingBuild, setDownloadingBuild] = useState<string | null>(null);
 
   const [userEmail, setUserEmail] = useState("");
@@ -75,6 +78,7 @@ export default function Home() {
 
   const wipeSensitiveWorkspaceState = useCallback(() => {
     setProjects([]);
+    setAuditEvents([]);
     setSelectedProjectId(null);
     setDrawerOpen(false);
     setAIResults({});
@@ -124,6 +128,13 @@ export default function Home() {
         const loaded: Project[] = await response.json();
         setProjects(loaded);
         setApiConnected(true);
+
+        const auditResponse = await apiFetch(`${API_URL}/api/v1/audit-events`, {
+          cache: "no-store",
+        });
+        if (auditResponse.ok) {
+          setAuditEvents(await auditResponse.json());
+        }
 
         const healthResponse = await fetch(`${API_URL}/health`, { cache: "no-store" });
         if (healthResponse.ok) {
@@ -520,6 +531,65 @@ export default function Home() {
     }
   }
 
+  async function rollbackDeployment(deploymentId: string) {
+    setRollingBackId(deploymentId);
+    setError("");
+    try {
+      const response = await apiFetch(`${API_URL}/api/v1/deployments/${deploymentId}/rollback`, {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      await refreshProjects();
+    } catch (reason) {
+      setError(
+        reason instanceof Error ? reason.message : "Could not queue deployment rollback.",
+      );
+    } finally {
+      setRollingBackId(null);
+    }
+  }
+
+  async function addDomain(
+    projectId: string,
+    pagesProjectName: string,
+    hostname: string,
+  ) {
+    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/domains`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pages_project_name: pagesProjectName, hostname }),
+    });
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    await refreshProjects();
+  }
+
+  async function verifyDomain(projectId: string, domainId: string) {
+    const response = await apiFetch(
+      `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}/verify`,
+      { method: "POST" },
+    );
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    await refreshProjects();
+  }
+
+  async function deleteDomain(projectId: string, domainId: string) {
+    const response = await apiFetch(
+      `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    await refreshProjects();
+  }
+
+  async function deleteProject(projectId: string) {
+    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}`, {
+      method: "DELETE",
+    });
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    setSelectedProjectId(null);
+    await refreshProjects();
+  }
+
   async function requestAI(
     key: string,
     path: string,
@@ -645,6 +715,7 @@ export default function Home() {
               aiErrors={aiErrors}
               buildingProject={buildingProject}
               deployingBuild={deployingBuild}
+              rollingBackId={rollingBackId}
               downloadingBuild={downloadingBuild}
               onBack={() => setSelectedProjectId(null)}
               onUploadSource={uploadSource}
@@ -653,6 +724,11 @@ export default function Home() {
               onCancelBuild={cancelBuild}
               onDownloadArtifact={downloadArtifact}
               onStartDeployment={startDeployment}
+              onRollbackDeployment={rollbackDeployment}
+              onAddDomain={addDomain}
+              onVerifyDomain={verifyDomain}
+              onDeleteDomain={deleteDomain}
+              onDeleteProject={deleteProject}
               onRequestSummary={(id) =>
                 void requestAI(
                   `project-${id}`,
@@ -830,6 +906,7 @@ export default function Home() {
               aiProvider={aiProvider}
               onChangeAIProvider={setAIProvider}
               managedAuthEnabled={managedAuthEnabled}
+              auditEvents={auditEvents}
             />
           )}
         </main>

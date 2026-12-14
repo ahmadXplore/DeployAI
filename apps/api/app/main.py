@@ -28,7 +28,11 @@ from .cloudflare import (
     PRODUCTION_ENVIRONMENT,
     PREVIEW_ENVIRONMENT,
     DeploymentFailure,
+    add_pages_domain,
     cloudflare_status,
+    get_pages_domain,
+    remove_pages_domain,
+    validate_hostname,
     validate_project_name,
 )
 from .github_import import GitHubImportError, download_public_repository
@@ -40,6 +44,7 @@ from .storage import (
     UPLOADS_DIR,
     connect,
     initialize,
+    record_audit_event,
     utc_now,
 )
 
@@ -57,7 +62,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=web_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -82,6 +87,11 @@ class UpdateBuildConfig(BaseModel):
 class CreateDeployment(BaseModel):
     project_name: str = Field(min_length=1, max_length=58)
     environment: Literal["production", "preview"] = PREVIEW_ENVIRONMENT
+
+
+class CreateDomain(BaseModel):
+    pages_project_name: str = Field(min_length=1, max_length=58)
+    hostname: str = Field(min_length=3, max_length=253)
 
 
 class AIRequest(BaseModel):
@@ -178,7 +188,88 @@ def create_project(
         "analysis": None,
         "build_config": None,
         "builds": [],
+        "domains": [],
     }
+
+
+@app.delete("/api/v1/projects/{project_id}")
+def delete_project(project_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    allowed_roots = (
+        UPLOADS_DIR.resolve(),
+        BUILD_SOURCES_DIR.resolve(),
+        ARTIFACTS_DIR.resolve(),
+    )
+    paths_to_unlink: list[Path] = []
+    with connect() as connection:
+        connection.begin_write()
+        project = connection.execute(
+            "SELECT id, name, source_path FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+
+        active_build = connection.execute(
+            "SELECT id FROM builds WHERE project_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if active_build:
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active builds to finish or cancel them before deleting this project.",
+            )
+
+        active_deployment = connection.execute(
+            """
+            SELECT d.id FROM deployments d
+            JOIN builds b ON b.id = d.build_id
+            WHERE b.project_id = ? AND d.status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+        if active_deployment:
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active deployments to finish before deleting this project.",
+            )
+
+        if project["source_path"]:
+            paths_to_unlink.append(Path(project["source_path"]))
+        build_rows = connection.execute(
+            "SELECT source_path, artifact_path FROM builds WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+        for build_row in build_rows:
+            if build_row["source_path"]:
+                paths_to_unlink.append(Path(build_row["source_path"]))
+            if build_row["artifact_path"]:
+                paths_to_unlink.append(Path(build_row["artifact_path"]))
+
+        connection.execute(
+            "DELETE FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "project.deleted",
+            project_id=project_id,
+            metadata={"name": project["name"]},
+        )
+
+    for candidate in paths_to_unlink:
+        try:
+            resolved = candidate.resolve()
+            if any(resolved.parent == root for root in allowed_roots) and resolved.is_file():
+                resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"deleted": True, "id": project_id}
 
 
 def _store_project_source(
@@ -349,6 +440,7 @@ def import_github_project(
         "analysis": analysis,
         "build_config": config,
         "builds": [],
+        "domains": [],
     }
 
 
@@ -672,6 +764,329 @@ def create_deployment(
     }
 
 
+@app.post("/api/v1/deployments/{deployment_id}/rollback", status_code=202)
+def rollback_deployment(
+    deployment_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(deployment_id):
+        raise HTTPException(status_code=404, detail="Deployment not found.")
+
+    with connect() as connection:
+        connection.begin_write()
+        target = connection.execute(
+            """
+            SELECT d.id, d.build_id, d.project_name, d.branch, d.status AS deployment_status,
+                   b.project_id, b.status AS build_status, b.artifact_path
+            FROM deployments d
+            JOIN builds b ON b.id = d.build_id
+            JOIN projects p ON p.id = b.project_id
+            WHERE d.id = ? AND p.owner_id = ? FOR UPDATE OF d
+            """,
+            (deployment_id, owner_id),
+        ).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        if target["deployment_status"] != "succeeded":
+            raise HTTPException(
+                status_code=409,
+                detail="Only a previously succeeded deployment can be rolled back to.",
+            )
+        if target["build_status"] != "succeeded" or not target["artifact_path"]:
+            raise HTTPException(
+                status_code=409,
+                detail="The build artifact for that deployment is unavailable.",
+            )
+        artifact = Path(target["artifact_path"])
+        if not artifact.is_file() or artifact.resolve().parent != ARTIFACTS_DIR.resolve():
+            raise HTTPException(
+                status_code=409,
+                detail="The validated build artifact for rollback is missing.",
+            )
+        configuration = cloudflare_status()
+        if not configuration["configured"]:
+            raise HTTPException(status_code=503, detail=configuration["message"])
+
+        active = connection.execute(
+            """
+            SELECT d.id FROM deployments d
+            JOIN builds b ON b.id = d.build_id
+            WHERE b.project_id = ? AND d.status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            (target["project_id"],),
+        ).fetchone()
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail="This project already has a queued or running deployment.",
+            )
+
+        new_deployment_id = str(uuid.uuid4())
+        created_at = utc_now()
+        connection.execute(
+            """
+            INSERT INTO deployments
+                (id, build_id, project_name, branch, status, created_at, rollback_from_deployment_id)
+            VALUES (?, ?, ?, ?, 'queued', ?, ?)
+            """,
+            (
+                new_deployment_id,
+                target["build_id"],
+                target["project_name"],
+                target["branch"],
+                created_at,
+                deployment_id,
+            ),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "deployment.rollback",
+            project_id=target["project_id"],
+            metadata={
+                "from_deployment_id": deployment_id,
+                "to_deployment_id": new_deployment_id,
+                "build_id": target["build_id"],
+                "project_name": target["project_name"],
+                "branch": target["branch"],
+            },
+        )
+    return {
+        "id": new_deployment_id,
+        "build_id": target["build_id"],
+        "project_name": target["project_name"],
+        "branch": target["branch"],
+        "status": "queued",
+        "created_at": created_at,
+        "rollback_from_deployment_id": deployment_id,
+    }
+
+
+@app.get("/api/v1/projects/{project_id}/domains")
+def list_domains(project_id: str, owner_id: str = Depends(current_owner_id)) -> list[dict]:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        rows = connection.execute(
+            "SELECT * FROM domains WHERE project_id = ? ORDER BY created_at DESC",
+            (project_id,),
+        ).fetchall()
+    return [_serialize_domain(row) for row in rows]
+
+
+@app.post("/api/v1/projects/{project_id}/domains", status_code=201)
+def create_domain(
+    project_id: str,
+    payload: CreateDomain,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    try:
+        pages_project_name = validate_project_name(payload.pages_project_name.strip())
+        hostname = validate_hostname(payload.hostname)
+    except DeploymentFailure as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        existing = connection.execute(
+            "SELECT id FROM domains WHERE project_id = ? AND hostname = ?",
+            (project_id, hostname),
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="This domain is already added to the project.")
+
+    try:
+        registered = add_pages_domain(pages_project_name, hostname)
+    except DeploymentFailure as exc:
+        status_code = 503 if "token and account ID" in str(exc) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    domain_id = str(uuid.uuid4())
+    now = utc_now()
+    verified_at = now if registered["verification_status"] == "active" else None
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO domains (
+                id, project_id, pages_project_name, hostname, cname_target,
+                provider_status, verification_status, ssl_status,
+                verification_data_json, verification_error, created_at, updated_at, verified_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                domain_id,
+                project_id,
+                pages_project_name,
+                hostname,
+                registered["cname_target"],
+                registered["provider_status"],
+                registered["verification_status"],
+                registered["ssl_status"],
+                json.dumps(registered["verification_data"]),
+                registered["verification_error"],
+                now,
+                now,
+                verified_at,
+            ),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "domain.added",
+            project_id=project_id,
+            metadata={"domain_id": domain_id, "hostname": hostname, "pages_project_name": pages_project_name},
+        )
+        row = connection.execute("SELECT * FROM domains WHERE id = ?", (domain_id,)).fetchone()
+    return _serialize_domain(row)
+
+
+@app.post("/api/v1/projects/{project_id}/domains/{domain_id}/verify")
+def verify_domain(
+    project_id: str,
+    domain_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id) or not _valid_project_id(domain_id):
+        raise HTTPException(status_code=404, detail="Domain not found.")
+    with connect() as connection:
+        domain = connection.execute(
+            """
+            SELECT d.* FROM domains d
+            JOIN projects p ON p.id = d.project_id
+            WHERE d.id = ? AND d.project_id = ? AND p.owner_id = ?
+            """,
+            (domain_id, project_id, owner_id),
+        ).fetchone()
+    if domain is None:
+        raise HTTPException(status_code=404, detail="Domain not found.")
+
+    try:
+        refreshed = get_pages_domain(domain["pages_project_name"], domain["hostname"])
+    except DeploymentFailure as exc:
+        status_code = 503 if "token and account ID" in str(exc) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    now = utc_now()
+    verified_at = domain["verified_at"] or (now if refreshed["verification_status"] == "active" else None)
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE domains
+            SET provider_status = ?, verification_status = ?, ssl_status = ?,
+                verification_data_json = ?, verification_error = ?, updated_at = ?, verified_at = ?
+            WHERE id = ? AND project_id = ?
+            """,
+            (
+                refreshed["provider_status"],
+                refreshed["verification_status"],
+                refreshed["ssl_status"],
+                json.dumps(refreshed["verification_data"]),
+                refreshed["verification_error"],
+                now,
+                verified_at,
+                domain_id,
+                project_id,
+            ),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "domain.verified",
+            project_id=project_id,
+            metadata={
+                "domain_id": domain_id,
+                "hostname": domain["hostname"],
+                "verification_status": refreshed["verification_status"],
+            },
+        )
+        row = connection.execute("SELECT * FROM domains WHERE id = ?", (domain_id,)).fetchone()
+    return _serialize_domain(row)
+
+
+@app.delete("/api/v1/projects/{project_id}/domains/{domain_id}")
+def delete_domain(
+    project_id: str,
+    domain_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id) or not _valid_project_id(domain_id):
+        raise HTTPException(status_code=404, detail="Domain not found.")
+    with connect() as connection:
+        domain = connection.execute(
+            """
+            SELECT d.* FROM domains d
+            JOIN projects p ON p.id = d.project_id
+            WHERE d.id = ? AND d.project_id = ? AND p.owner_id = ?
+            """,
+            (domain_id, project_id, owner_id),
+        ).fetchone()
+    if domain is None:
+        raise HTTPException(status_code=404, detail="Domain not found.")
+
+    try:
+        remove_pages_domain(domain["pages_project_name"], domain["hostname"])
+    except DeploymentFailure as exc:
+        status_code = 503 if "token and account ID" in str(exc) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    with connect() as connection:
+        connection.execute("DELETE FROM domains WHERE id = ? AND project_id = ?", (domain_id, project_id))
+        record_audit_event(
+            connection,
+            owner_id,
+            "domain.removed",
+            project_id=project_id,
+            metadata={"domain_id": domain_id, "hostname": domain["hostname"]},
+        )
+    return {"deleted": True, "id": domain_id}
+
+
+@app.get("/api/v1/audit-events")
+def list_audit_events(owner_id: str = Depends(current_owner_id)) -> list[dict]:
+    _initialize()
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, project_id, action, metadata_json, created_at
+            FROM audit_events
+            WHERE owner_id = ?
+            ORDER BY created_at DESC
+            LIMIT 50
+            """,
+            (owner_id,),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "action": row["action"],
+            "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
 @app.get("/api/v1/builds/{build_id}/artifacts")
 def download_artifact(build_id: str, owner_id: str = Depends(current_owner_id)) -> FileResponse:
     if not _valid_project_id(build_id):
@@ -721,6 +1136,10 @@ def _serialize_project(row) -> dict:
             ).fetchall()
             for build in builds
         }
+        domains = connection.execute(
+            "SELECT * FROM domains WHERE project_id = ? ORDER BY created_at DESC",
+            (row["id"],),
+        ).fetchall()
     return {
         "id": row["id"],
         "name": row["name"],
@@ -732,6 +1151,29 @@ def _serialize_project(row) -> dict:
             _serialize_build(build, build_stages[build["id"]], build_deployments[build["id"]])
             for build in builds
         ],
+        "domains": [_serialize_domain(domain) for domain in domains],
+    }
+
+
+def _serialize_domain(domain) -> dict:
+    return {
+        "id": domain["id"],
+        "project_id": domain["project_id"],
+        "pages_project_name": domain["pages_project_name"],
+        "hostname": domain["hostname"],
+        "cname_target": domain["cname_target"],
+        "provider_status": domain["provider_status"],
+        "verification_status": domain["verification_status"],
+        "ssl_status": domain["ssl_status"],
+        "verification_data": (
+            json.loads(domain["verification_data_json"])
+            if domain["verification_data_json"]
+            else {}
+        ),
+        "verification_error": domain["verification_error"],
+        "created_at": domain["created_at"],
+        "updated_at": domain["updated_at"],
+        "verified_at": domain["verified_at"],
     }
 
 
@@ -766,6 +1208,10 @@ def _serialize_build(build, stages, deployments) -> dict:
                 "deployment_url": deployment["deployment_url"],
                 "error": deployment["error"],
                 "log": deployment["log_text"],
+                "verification_status": deployment["verification_status"],
+                "http_status": deployment["http_status"],
+                "verified_at": deployment["verified_at"],
+                "rollback_from_deployment_id": deployment["rollback_from_deployment_id"],
             }
             for deployment in deployments
         ],

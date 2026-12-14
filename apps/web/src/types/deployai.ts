@@ -41,6 +41,39 @@ export type Deployment = {
   deployment_url: string | null;
   error: string | null;
   log: string;
+  verification_status?: string | null;
+  http_status?: number | null;
+  verified_at?: string | null;
+  rollback_from_deployment_id?: string | null;
+};
+
+export type DomainRecord = {
+  id: string;
+  project_id: string;
+  pages_project_name: string;
+  hostname: string;
+  cname_target: string;
+  provider_status: string;
+  verification_status: string;
+  ssl_status: string;
+  verification_data: {
+    cname_target?: string;
+    validation_method?: string | null;
+    txt_name?: string | null;
+    txt_value?: string | null;
+  };
+  verification_error: string | null;
+  created_at: string;
+  updated_at: string;
+  verified_at: string | null;
+};
+
+export type AuditEvent = {
+  id: string;
+  project_id: string | null;
+  action: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
 };
 
 export type Build = {
@@ -88,7 +121,8 @@ export type Project = {
   analysis: Analysis | null;
   build_config: BuildConfig | null;
   builds: Build[];
+  domains?: DomainRecord[];
 };
 
 export type WorkspaceView = "projects" | "builds" | "deployments" | "system";
-export type WorkbenchTab = "overview" | "pipeline" | "deployments";
+export type WorkbenchTab = "overview" | "pipeline" | "deployments" | "domains";

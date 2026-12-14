@@ -1,8 +1,10 @@
 "use client";
 
+import { formatTimestamp } from "@/lib/api";
 import type {
   AIProvider,
   AIStatus,
+  AuditEvent,
   CloudflareStatus,
   WorkerStatus,
 } from "@/types/deployai";
@@ -15,6 +17,7 @@ type SystemStatusViewProps = {
   aiProvider: AIProvider;
   onChangeAIProvider: (provider: AIProvider) => void;
   managedAuthEnabled: boolean;
+  auditEvents: AuditEvent[];
 };
 
 export function SystemStatusView({
@@ -25,6 +28,7 @@ export function SystemStatusView({
   aiProvider,
   onChangeAIProvider,
   managedAuthEnabled,
+  auditEvents,
 }: SystemStatusViewProps) {
   return (
     <div className="animate-in">
@@ -33,7 +37,7 @@ export function SystemStatusView({
           <div className="eyebrow">Environment Diagnostics</div>
           <h1 className="page-title">System &amp; AI Configuration</h1>
           <p className="page-sub">
-            Live control-plane health, container engine status, and AI assistant routing.
+            Live control-plane health, container engine status, AI provider routing, and workspace audit log.
           </p>
         </div>
       </div>
@@ -146,6 +150,56 @@ export function SystemStatusView({
             </span>
           </div>
         </div>
+      </div>
+
+      {/* Audit Trail */}
+      <div className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">Audit Trail</h2>
+            <p className="panel-sub">Recorded rollbacks, domain changes, and project deletions</p>
+          </div>
+          <span className="badge badge-muted tabular">{auditEvents.length} events</span>
+        </div>
+
+        {auditEvents.length === 0 ? (
+          <p className="hint" style={{ margin: 0 }}>
+            No audit events recorded yet. Rollbacks, custom domain actions, and project deletions appear here.
+          </p>
+        ) : (
+          <div className="table-wrap" style={{ boxShadow: "none" }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>Project</th>
+                  <th>Details</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditEvents.map((evt) => (
+                  <tr key={evt.id}>
+                    <td>
+                      <span className="badge badge-signal mono">{evt.action}</span>
+                    </td>
+                    <td className="mono tabular" style={{ fontSize: 12 }}>
+                      {evt.project_id ? `#${evt.project_id.slice(0, 8)}` : "—"}
+                    </td>
+                    <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                      {Object.entries(evt.metadata)
+                        .map(([k, v]) => `${k}=${String(v)}`)
+                        .join(" · ") || "—"}
+                    </td>
+                    <td className="tabular" style={{ color: "var(--ink-muted)" }}>
+                      {formatTimestamp(evt.created_at)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <div className="safety-footer">

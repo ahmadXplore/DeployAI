@@ -54,11 +54,18 @@ class DeploymentWorkerTests(unittest.TestCase):
 
                 deployment = worker._claim_deployment()
                 self.assertEqual(deployment["status"], "running")
-                with patch.object(
-                    worker,
-                    "deploy_artifact",
-                    return_value=("https://deployai-preview.my-site.pages.dev", "Upload complete."),
-                ) as deploy:
+                with (
+                    patch.object(
+                        worker,
+                        "deploy_artifact",
+                        return_value=("https://deployai-preview.my-site.pages.dev", "Upload complete."),
+                    ) as deploy,
+                    patch.object(
+                        worker,
+                        "verify_deployment_url",
+                        return_value={"verification_status": "verified", "http_status": 200, "error": None},
+                    ),
+                ):
                     worker._run_deployment(deployment)
                 self.assertEqual(deploy.call_args.kwargs["environment"], "preview")
 
@@ -69,6 +76,8 @@ class DeploymentWorkerTests(unittest.TestCase):
                 self.assertEqual(result["status"], "succeeded")
                 self.assertEqual(result["deployment_url"], "https://deployai-preview.my-site.pages.dev")
                 self.assertEqual(result["log_text"], "Upload complete.")
+                self.assertEqual(result["verification_status"], "verified")
+                self.assertEqual(result["http_status"], 200)
 
                 with storage.connect() as connection:
                     connection.execute(
@@ -85,11 +94,18 @@ class DeploymentWorkerTests(unittest.TestCase):
                         ),
                     )
                 deployment = worker._claim_deployment()
-                with patch.object(
-                    worker,
-                    "deploy_artifact",
-                    return_value=("https://my-site.pages.dev", "Upload complete."),
-                ) as deploy:
+                with (
+                    patch.object(
+                        worker,
+                        "deploy_artifact",
+                        return_value=("https://my-site.pages.dev", "Upload complete."),
+                    ) as deploy,
+                    patch.object(
+                        worker,
+                        "verify_deployment_url",
+                        return_value={"verification_status": "verified", "http_status": 200, "error": None},
+                    ),
+                ):
                     worker._run_deployment(deployment)
                 self.assertEqual(deploy.call_args.kwargs["environment"], "production")
 

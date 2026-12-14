@@ -2,13 +2,14 @@
 
 import { ChangeEvent, FormEvent, useEffect, useId, useState } from "react";
 
-import { formatFramework, formatRelativeDate } from "@/lib/api";
+import { formatFramework, formatRelativeDate, formatTimestamp } from "@/lib/api";
 import type {
   AIProvider,
   AIStatus,
   BuildConfig,
   CloudflareStatus,
   DeploymentEnvironment,
+  DomainRecord,
   Project,
   WorkbenchTab,
 } from "@/types/deployai";
@@ -25,6 +26,7 @@ type ProjectWorkbenchProps = {
   aiErrors: Record<string, string>;
   buildingProject: string | null;
   deployingBuild: string | null;
+  rollingBackId: string | null;
   downloadingBuild: string | null;
   onBack: () => void;
   onUploadSource: (projectId: string, file: File) => Promise<void>;
@@ -37,6 +39,15 @@ type ProjectWorkbenchProps = {
     projectName: string,
     environment: DeploymentEnvironment,
   ) => Promise<void>;
+  onRollbackDeployment: (deploymentId: string) => Promise<void>;
+  onAddDomain: (
+    projectId: string,
+    pagesProjectName: string,
+    hostname: string,
+  ) => Promise<void>;
+  onVerifyDomain: (projectId: string, domainId: string) => Promise<void>;
+  onDeleteDomain: (projectId: string, domainId: string) => Promise<void>;
+  onDeleteProject: (projectId: string) => Promise<void>;
   onRequestSummary: (projectId: string) => void;
   onRequestDiagnosis: (buildId: string) => void;
 };
@@ -51,6 +62,7 @@ export function ProjectWorkbench({
   aiErrors,
   buildingProject,
   deployingBuild,
+  rollingBackId,
   downloadingBuild,
   onBack,
   onUploadSource,
@@ -59,22 +71,46 @@ export function ProjectWorkbench({
   onCancelBuild,
   onDownloadArtifact,
   onStartDeployment,
+  onRollbackDeployment,
+  onAddDomain,
+  onVerifyDomain,
+  onDeleteDomain,
+  onDeleteProject,
   onRequestSummary,
   onRequestDiagnosis,
 }: ProjectWorkbenchProps) {
   const [tab, setTab] = useState<WorkbenchTab>("overview");
   const [uploadingSource, setUploadingSource] = useState(false);
   const [sourceError, setSourceError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const latestSucceededBuild = project.builds.find(
     (b) => b.status === "succeeded" && b.artifact_available,
   );
   const allDeployments = project.builds.flatMap((build) =>
-    build.deployments.map((d) => ({ ...d, buildId: build.id })),
+    build.deployments.map((d) => ({
+      ...d,
+      buildId: build.id,
+      artifactAvailable: build.artifact_available,
+    })),
   );
+  const domains: DomainRecord[] = project.domains ?? [];
   const liveBuild = project.builds.find((b) =>
     ["queued", "running"].includes(b.status),
   );
+  const hasActiveDeployment = allDeployments.some((d) =>
+    ["queued", "running"].includes(d.status),
+  );
+  const defaultPagesSiteName = allDeployments[0]?.project_name ?? "";
+
+  async function copyText(key: string, value: string) {
+    await navigator.clipboard.writeText(value).catch(() => null);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1400);
+  }
 
   async function handleZipUpload(event: ChangeEvent<HTMLInputElement>) {
     const selected = event.target.files?.[0];
@@ -96,6 +132,19 @@ export function ProjectWorkbench({
   async function handleBuildClick() {
     await onStartBuild(project.id);
     setTab("pipeline");
+  }
+
+  async function handleConfirmDelete() {
+    setDeletingProject(true);
+    setDeleteError("");
+    try {
+      await onDeleteProject(project.id);
+    } catch (reason) {
+      setDeleteError(
+        reason instanceof Error ? reason.message : "Could not delete project.",
+      );
+      setDeletingProject(false);
+    }
   }
 
   return (
@@ -224,6 +273,18 @@ export function ProjectWorkbench({
               {allDeployments.length}
             </span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "domains"}
+            className={`wb-tab ${tab === "domains" ? "active" : ""}`}
+            onClick={() => setTab("domains")}
+          >
+            Custom Domains
+            <span className="badge badge-muted tabular" style={{ padding: "1px 7px" }}>
+              {domains.length}
+            </span>
+          </button>
         </div>
       </section>
 
@@ -335,32 +396,83 @@ export function ProjectWorkbench({
             )}
           </div>
 
-          {/* Right Column: Build Config Editor */}
-          <div className="panel">
-            <div className="panel-head">
-              <div>
-                <h2 className="panel-title">Build Plan Configuration</h2>
-                <p className="panel-sub">Allowlisted commands and verified output path</p>
+          {/* Right Column: Build Config Editor + Danger Zone */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">Build Plan Configuration</h2>
+                  <p className="panel-sub">Allowlisted commands and verified output path</p>
+                </div>
               </div>
+
+              {project.analysis?.supported && project.build_config ? (
+                <BuildPlanEditor
+                  key={`${project.id}-${project.build_config.updated_at ?? ""}`}
+                  project={project}
+                  building={buildingProject === project.id || Boolean(liveBuild)}
+                  onSave={(cfg) => onSaveConfig(project.id, cfg)}
+                  onBuild={() => void handleBuildClick()}
+                />
+              ) : (
+                <div className="empty-state" style={{ padding: "28px 16px" }}>
+                  <p style={{ marginBottom: 0 }}>
+                    {project.analysis
+                      ? "This project type is not supported by the isolated build worker yet."
+                      : "Upload a supported Static HTML, React + Vite, or Next.js static export archive to configure its build."}
+                  </p>
+                </div>
+              )}
             </div>
 
-            {project.analysis?.supported && project.build_config ? (
-              <BuildPlanEditor
-                key={`${project.id}-${project.build_config.updated_at ?? ""}`}
-                project={project}
-                building={buildingProject === project.id || Boolean(liveBuild)}
-                onSave={(cfg) => onSaveConfig(project.id, cfg)}
-                onBuild={() => void handleBuildClick()}
-              />
-            ) : (
-              <div className="empty-state" style={{ padding: "28px 16px" }}>
-                <p style={{ marginBottom: 0 }}>
-                  {project.analysis
-                    ? "This project type is not supported by the isolated build worker yet."
-                    : "Upload a supported Static HTML, React + Vite, or Next.js static export archive to configure its build."}
-                </p>
+            <div className="panel" style={{ borderColor: "var(--crimson-border)" }}>
+              <div className="panel-head" style={{ marginBottom: 8 }}>
+                <div>
+                  <h2 className="panel-title" style={{ color: "var(--crimson)" }}>
+                    Delete Project
+                  </h2>
+                  <p className="panel-sub">
+                    Permanently removes this project, build logs, source snapshots, and local artifacts.
+                  </p>
+                </div>
               </div>
-            )}
+
+              {deleteError && (
+                <div className="banner banner-error" style={{ marginBottom: 10 }}>
+                  {deleteError}
+                </div>
+              )}
+
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={Boolean(liveBuild) || hasActiveDeployment}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  Delete project
+                </button>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={deletingProject}
+                    onClick={() => void handleConfirmDelete()}
+                  >
+                    {deletingProject ? "Deleting…" : "Confirm permanent delete"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={deletingProject}
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -420,10 +532,9 @@ export function ProjectWorkbench({
             ) : (
               <CloudflareDeployPanel
                 buildId={latestSucceededBuild.id}
+                defaultSiteName={defaultPagesSiteName}
                 busy={deployingBuild === latestSucceededBuild.id}
-                disabled={latestSucceededBuild.deployments.some((d) =>
-                  ["queued", "running"].includes(d.status),
-                )}
+                disabled={hasActiveDeployment}
                 onDeploy={(siteName, env) =>
                   void onStartDeployment(latestSucceededBuild.id, siteName, env)
                 }
@@ -434,8 +545,8 @@ export function ProjectWorkbench({
           <div className="panel">
             <div className="panel-head">
               <div>
-                <h2 className="panel-title">Deployment History</h2>
-                <p className="panel-sub">Recent Production and Preview rollouts for this project</p>
+                <h2 className="panel-title">Deployment History &amp; Rollback</h2>
+                <p className="panel-sub">Verified URLs, health checks, and one-click artifact rollback</p>
               </div>
             </div>
 
@@ -443,7 +554,7 @@ export function ProjectWorkbench({
               <p className="hint">No Cloudflare Pages deployments triggered for this project yet.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {allDeployments.map((deployment) => (
+                {allDeployments.map((deployment, index) => (
                   <div
                     key={deployment.id}
                     style={{
@@ -462,7 +573,7 @@ export function ProjectWorkbench({
                         flexWrap: "wrap",
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span
                           className={`badge ${
                             deployment.status === "succeeded"
@@ -476,19 +587,60 @@ export function ProjectWorkbench({
                         </span>
                         <strong style={{ fontSize: 13 }}>{deployment.project_name}</strong>
                         <span className="badge badge-muted mono">{deployment.branch}</span>
+                        {deployment.verification_status === "verified" && (
+                          <span className="badge badge-signal tabular">
+                            Verified · HTTP {deployment.http_status ?? 200}
+                          </span>
+                        )}
+                        {deployment.verification_status === "failed" && (
+                          <span className="badge badge-warn">Health check failed</span>
+                        )}
+                        {deployment.rollback_from_deployment_id && (
+                          <span className="badge badge-muted">Rollback</span>
+                        )}
                       </div>
 
-                      {deployment.deployment_url && (
-                        <a
-                          href={deployment.deployment_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn btn-secondary btn-sm"
-                          style={{ textDecoration: "none" }}
-                        >
-                          {deployment.branch === "production" ? "Open live site ↗" : "Open preview ↗"}
-                        </a>
-                      )}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {deployment.deployment_url && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => void copyText(`url-${deployment.id}`, deployment.deployment_url!)}
+                            >
+                              {copiedKey === `url-${deployment.id}` ? "Copied" : "Copy URL"}
+                            </button>
+                            <a
+                              href={deployment.deployment_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="btn btn-secondary btn-sm"
+                              style={{ textDecoration: "none" }}
+                            >
+                              {deployment.branch === "production" ? "Open live site ↗" : "Open preview ↗"}
+                            </a>
+                          </>
+                        )}
+
+                        {index > 0 &&
+                          deployment.status === "succeeded" &&
+                          deployment.artifactAvailable &&
+                          cloudflareStatus.configured && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={hasActiveDeployment || rollingBackId === deployment.id}
+                              onClick={() => void onRollbackDeployment(deployment.id)}
+                            >
+                              {rollingBackId === deployment.id ? "Rolling back…" : "Rollback"}
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    <div className="hint mono" style={{ marginTop: 6 }}>
+                      Build #{deployment.buildId.slice(0, 8)} ·{" "}
+                      {formatTimestamp(deployment.finished_at ?? deployment.created_at)}
                     </div>
 
                     {deployment.error && (
@@ -529,6 +681,282 @@ export function ProjectWorkbench({
           </div>
         </div>
       )}
+
+      {/* TAB 4: CUSTOM DOMAINS */}
+      {tab === "domains" && (
+        <CustomDomainsTab
+          projectId={project.id}
+          domains={domains}
+          defaultPagesSiteName={defaultPagesSiteName}
+          cloudflareConfigured={cloudflareStatus.configured}
+          copiedKey={copiedKey}
+          onCopy={copyText}
+          onAddDomain={onAddDomain}
+          onVerifyDomain={onVerifyDomain}
+          onDeleteDomain={onDeleteDomain}
+        />
+      )}
+    </div>
+  );
+}
+
+function CustomDomainsTab({
+  projectId,
+  domains,
+  defaultPagesSiteName,
+  cloudflareConfigured,
+  copiedKey,
+  onCopy,
+  onAddDomain,
+  onVerifyDomain,
+  onDeleteDomain,
+}: {
+  projectId: string;
+  domains: DomainRecord[];
+  defaultPagesSiteName: string;
+  cloudflareConfigured: boolean;
+  copiedKey: string | null;
+  onCopy: (key: string, value: string) => Promise<void>;
+  onAddDomain: (
+    projectId: string,
+    pagesProjectName: string,
+    hostname: string,
+  ) => Promise<void>;
+  onVerifyDomain: (projectId: string, domainId: string) => Promise<void>;
+  onDeleteDomain: (projectId: string, domainId: string) => Promise<void>;
+}) {
+  const [pagesProjectName, setPagesProjectName] = useState(defaultPagesSiteName);
+  const [hostname, setHostname] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!pagesProjectName && defaultPagesSiteName) {
+      setPagesProjectName(defaultPagesSiteName);
+    }
+  }, [defaultPagesSiteName, pagesProjectName]);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await onAddDomain(projectId, pagesProjectName.trim(), hostname.trim());
+      setHostname("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not add custom domain.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerify(domainId: string) {
+    setVerifyingId(domainId);
+    setError("");
+    try {
+      await onVerifyDomain(projectId, domainId);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not verify domain.");
+    } finally {
+      setVerifyingId(null);
+    }
+  }
+
+  async function handleRemove(domainId: string) {
+    setRemovingId(domainId);
+    setError("");
+    try {
+      await onDeleteDomain(projectId, domainId);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not remove domain.");
+    } finally {
+      setRemovingId(null);
+    }
+  }
+
+  return (
+    <div className="wb-grid animate-in">
+      <div className="panel">
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">Attach Custom Domain</h2>
+            <p className="panel-sub">Register a domain on Cloudflare Pages and receive manual DNS records</p>
+          </div>
+        </div>
+
+        {error && (
+          <div className="banner banner-error" role="alert">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit}>
+          <div className="field">
+            <label className="field-label" htmlFor="domain-pages-project">
+              Cloudflare Pages site name
+            </label>
+            <input
+              id="domain-pages-project"
+              className="input input-mono"
+              value={pagesProjectName}
+              onChange={(e) => setPagesProjectName(e.target.value)}
+              placeholder="e.g. my-portfolio-site"
+              pattern="[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?"
+              maxLength={58}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="domain-hostname">
+              Custom hostname
+              <span className="field-opt">NO HTTP:// OR PATH</span>
+            </label>
+            <input
+              id="domain-hostname"
+              className="input input-mono"
+              value={hostname}
+              onChange={(e) => setHostname(e.target.value)}
+              placeholder="app.example.com"
+              maxLength={253}
+              required
+            />
+          </div>
+
+          <div className="banner banner-info" style={{ marginBottom: 16 }}>
+            <span style={{ fontSize: 12 }}>
+              Domain registration is purchased separately. DeployAI never asks for your registrar password—add the generated CNAME/TXT records at your DNS provider, then click Verify.
+            </span>
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-signal"
+            style={{ width: "100%" }}
+            disabled={busy || !cloudflareConfigured}
+          >
+            {busy ? "Registering with Cloudflare…" : "Add custom domain →"}
+          </button>
+        </form>
+      </div>
+
+      <div className="panel">
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">DNS &amp; SSL Verification</h2>
+            <p className="panel-sub">Configure these records at your DNS provider</p>
+          </div>
+        </div>
+
+        {domains.length === 0 ? (
+          <p className="hint">No custom domains attached to this project yet.</p>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {domains.map((domain) => (
+              <div
+                key={domain.id}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-md)",
+                  padding: 14,
+                  background: "var(--bg-canvas)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <strong className="mono" style={{ fontSize: 13.5 }}>
+                      {domain.hostname}
+                    </strong>
+                    <span
+                      className={`badge ${
+                        domain.verification_status === "active"
+                          ? "badge-ok"
+                          : domain.verification_status === "failed"
+                          ? "badge-err"
+                          : "badge-warn"
+                      }`}
+                    >
+                      {domain.verification_status}
+                    </span>
+                    <span className="badge badge-muted mono">SSL: {domain.ssl_status}</span>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={verifyingId === domain.id}
+                      onClick={() => void handleVerify(domain.id)}
+                    >
+                      {verifyingId === domain.id ? "Checking…" : "Verify DNS"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={removingId === domain.id}
+                      onClick={() => void handleRemove(domain.id)}
+                    >
+                      {removingId === domain.id ? "Removing…" : "Remove"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="kv-list" style={{ marginTop: 10 }}>
+                  <div className="kv-row">
+                    <span>CNAME Target</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <code>{domain.cname_target}</code>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+                        onClick={() => void onCopy(`cname-${domain.id}`, domain.cname_target)}
+                      >
+                        {copiedKey === `cname-${domain.id}` ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {domain.verification_data?.txt_name && domain.verification_data?.txt_value && (
+                    <div className="kv-row">
+                      <span>TXT ({domain.verification_data.txt_name})</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <code>{domain.verification_data.txt_value}</code>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+                          onClick={() =>
+                            void onCopy(`txt-${domain.id}`, domain.verification_data.txt_value!)
+                          }
+                        >
+                          {copiedKey === `txt-${domain.id}` ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {domain.verification_error && (
+                  <div className="banner banner-error" style={{ marginTop: 10, marginBottom: 0 }}>
+                    {domain.verification_error}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -723,18 +1151,26 @@ function BuildPlanEditor({
 
 function CloudflareDeployPanel({
   buildId,
+  defaultSiteName,
   busy,
   disabled,
   onDeploy,
 }: {
   buildId: string;
+  defaultSiteName: string;
   busy: boolean;
   disabled: boolean;
   onDeploy: (projectName: string, environment: DeploymentEnvironment) => void;
 }) {
-  const [siteName, setSiteName] = useState("");
+  const [siteName, setSiteName] = useState(defaultSiteName);
   const [environment, setEnvironment] = useState<DeploymentEnvironment>("production");
   const id = useId();
+
+  useEffect(() => {
+    if (!siteName && defaultSiteName) {
+      setSiteName(defaultSiteName);
+    }
+  }, [defaultSiteName, siteName]);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

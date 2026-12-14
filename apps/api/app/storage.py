@@ -213,7 +213,56 @@ def _initialize_sqlite() -> None:
                 finished_at TEXT,
                 deployment_url TEXT,
                 error TEXT,
-                log_text TEXT NOT NULL DEFAULT ''
+                log_text TEXT NOT NULL DEFAULT '',
+                provider_deployment_id TEXT,
+                verification_status TEXT,
+                http_status INTEGER,
+                verified_at TEXT,
+                rollback_from_deployment_id TEXT
+            )
+            """
+        )
+        deployment_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(deployments)").fetchall()
+        }
+        for column, column_type in (
+            ("provider_deployment_id", "TEXT"),
+            ("verification_status", "TEXT"),
+            ("http_status", "INTEGER"),
+            ("verified_at", "TEXT"),
+            ("rollback_from_deployment_id", "TEXT"),
+        ):
+            if column not in deployment_columns:
+                connection.execute(f"ALTER TABLE deployments ADD COLUMN {column} {column_type}")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS domains (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                pages_project_name TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                cname_target TEXT NOT NULL,
+                provider_status TEXT NOT NULL DEFAULT 'pending',
+                verification_status TEXT NOT NULL DEFAULT 'pending',
+                ssl_status TEXT NOT NULL DEFAULT 'initializing',
+                verification_data_json TEXT,
+                verification_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                verified_at TEXT,
+                UNIQUE(project_id, hostname)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                project_id TEXT,
+                action TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
             )
             """
         )
@@ -235,6 +284,12 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS deployments_build_created ON deployments(build_id, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS domains_project_created ON domains(project_id, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)"
         )
         _create_default_build_configs(connection)
 
@@ -306,7 +361,40 @@ def _initialize_postgres() -> None:
                 finished_at TEXT,
                 deployment_url TEXT,
                 error TEXT,
-                log_text TEXT NOT NULL DEFAULT ''
+                log_text TEXT NOT NULL DEFAULT '',
+                provider_deployment_id TEXT,
+                verification_status TEXT,
+                http_status INTEGER,
+                verified_at TEXT,
+                rollback_from_deployment_id TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS domains (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                pages_project_name TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                cname_target TEXT NOT NULL,
+                provider_status TEXT NOT NULL DEFAULT 'pending',
+                verification_status TEXT NOT NULL DEFAULT 'pending',
+                ssl_status TEXT NOT NULL DEFAULT 'initializing',
+                verification_data_json TEXT,
+                verification_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                verified_at TEXT,
+                UNIQUE(project_id, hostname)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                project_id TEXT,
+                action TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
             )
             """,
             """
@@ -321,9 +409,16 @@ def _initialize_postgres() -> None:
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS source_path TEXT",
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS analysis_json TEXT",
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS config_json TEXT",
+            "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provider_deployment_id TEXT",
+            "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS verification_status TEXT",
+            "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS http_status INTEGER",
+            "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS verified_at TEXT",
+            "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS rollback_from_deployment_id TEXT",
             "CREATE INDEX IF NOT EXISTS builds_project_created ON builds(project_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS projects_owner_created ON projects(owner_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS deployments_build_created ON deployments(build_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS domains_project_created ON domains(project_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)",
         )
         for statement in statements:
             connection.execute(statement)
@@ -358,6 +453,31 @@ def _create_default_build_configs(connection: DatabaseConnection) -> None:
                 utc_now(),
             ),
         )
+
+
+def record_audit_event(
+    connection: DatabaseConnection,
+    owner_id: str,
+    action: str,
+    project_id: str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    import uuid
+
+    connection.execute(
+        """
+        INSERT INTO audit_events (id, owner_id, project_id, action, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(uuid.uuid4()),
+            owner_id,
+            project_id,
+            action,
+            json.dumps(metadata or {}),
+            utc_now(),
+        ),
+    )
 
 
 def utc_now() -> str:
