@@ -30,6 +30,7 @@ from .cloudflare import (
     DeploymentFailure,
     add_pages_domain,
     cloudflare_status,
+    delete_pages_project,
     get_pages_domain,
     remove_pages_domain,
     validate_hostname,
@@ -862,6 +863,98 @@ def rollback_deployment(
         "created_at": created_at,
         "rollback_from_deployment_id": deployment_id,
     }
+
+
+@app.delete("/api/v1/projects/{project_id}/sites/{pages_project_name}")
+def delete_live_site(
+    project_id: str,
+    pages_project_name: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    try:
+        site_name = validate_project_name(pages_project_name.strip())
+    except DeploymentFailure as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+
+        known_deployment = connection.execute(
+            """
+            SELECT d.id FROM deployments d
+            JOIN builds b ON b.id = d.build_id
+            WHERE b.project_id = ? AND d.project_name = ?
+            LIMIT 1
+            """,
+            (project_id, site_name),
+        ).fetchone()
+        known_domain = connection.execute(
+            "SELECT id FROM domains WHERE project_id = ? AND pages_project_name = ? LIMIT 1",
+            (project_id, site_name),
+        ).fetchone()
+        if known_deployment is None and known_domain is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No Cloudflare Pages site with this name is linked to this project.",
+            )
+
+        active = connection.execute(
+            """
+            SELECT d.id FROM deployments d
+            JOIN builds b ON b.id = d.build_id
+            WHERE b.project_id = ? AND d.project_name = ? AND d.status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            (project_id, site_name),
+        ).fetchone()
+        if active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active deployments to finish before deleting this live site.",
+            )
+
+    try:
+        delete_pages_project(site_name)
+    except DeploymentFailure as exc:
+        status_code = 503 if "token and account ID" in str(exc) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    now = utc_now()
+    with connect() as connection:
+        connection.begin_write()
+        connection.execute(
+            """
+            UPDATE deployments
+            SET status = 'removed',
+                deployment_url = NULL,
+                verification_status = NULL,
+                http_status = NULL,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE project_name = ?
+              AND build_id IN (SELECT id FROM builds WHERE project_id = ?)
+            """,
+            (now, site_name, project_id),
+        )
+        connection.execute(
+            "DELETE FROM domains WHERE project_id = ? AND pages_project_name = ?",
+            (project_id, site_name),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "deployment.site_deleted",
+            project_id=project_id,
+            metadata={"pages_project_name": site_name},
+        )
+    return {"deleted": True, "project_id": project_id, "pages_project_name": site_name}
 
 
 @app.get("/api/v1/projects/{project_id}/domains")

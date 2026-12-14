@@ -165,6 +165,32 @@ class Phase4And5RouteTests(unittest.TestCase):
         self.assertEqual(events[0]["action"], "project.deleted")
         self.assertEqual(events[0]["metadata"]["name"], "Alice site")
 
+    def test_delete_live_site_removes_pages_project_updates_deployments_and_audits(self) -> None:
+        with self.assertRaises(HTTPException) as raised:
+            main.delete_live_site(PROJECT_ID, "alice-site", "bob")
+        self.assertEqual(raised.exception.status_code, 404)
+
+        with self.assertRaises(HTTPException) as raised:
+            main.delete_live_site(PROJECT_ID, "unrelated-site", "alice")
+        self.assertEqual(raised.exception.status_code, 404)
+
+        with patch.object(main, "delete_pages_project") as delete_cf:
+            result = main.delete_live_site(PROJECT_ID, "alice-site", "alice")
+        delete_cf.assert_called_once_with("alice-site")
+        self.assertTrue(result["deleted"])
+
+        with storage.connect() as connection:
+            dep = connection.execute(
+                "SELECT status, deployment_url FROM deployments WHERE id = ?",
+                (DEPLOYMENT_ID,),
+            ).fetchone()
+        self.assertEqual(dep["status"], "removed")
+        self.assertIsNone(dep["deployment_url"])
+
+        events = main.list_audit_events("alice")
+        self.assertEqual(events[0]["action"], "deployment.site_deleted")
+        self.assertEqual(events[0]["metadata"]["pages_project_name"], "alice-site")
+
 
 if __name__ == "__main__":
     unittest.main()

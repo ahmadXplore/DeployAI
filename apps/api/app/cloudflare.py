@@ -211,7 +211,7 @@ def _pages_project_request(
     payload: dict | None = None,
 ) -> dict | None:
     projects_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/pages/projects"
-    if method == "GET":
+    if method in {"GET", "DELETE"}:
         project_path = urllib.parse.quote(project_name, safe="")
         url = f"{projects_url}/{project_path}"
     else:
@@ -223,6 +223,7 @@ def _pages_project_request(
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
+            "User-Agent": "DeployAI/0.3",
         },
         method=method,
     )
@@ -230,10 +231,10 @@ def _pages_project_request(
         with urllib.request.urlopen(request, timeout=PAGES_API_TIMEOUT_SECONDS) as response:
             response_body = response.read(1024 * 1024 + 1)
     except urllib.error.HTTPError as exc:
-        if (method == "GET" and exc.code == 404) or (method == "POST" and exc.code == 409):
+        if (method in {"GET", "DELETE"} and exc.code == 404) or (method == "POST" and exc.code == 409):
             return None
         raise DeploymentFailure(
-            f"Cloudflare Pages project setup failed (HTTP {exc.code}). "
+            f"Cloudflare Pages project request failed (HTTP {exc.code}). "
             "Check that the API token has Pages: Edit permission."
         ) from None
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -241,12 +242,16 @@ def _pages_project_request(
 
     if len(response_body) > 1024 * 1024:
         raise DeploymentFailure("Cloudflare returned an oversized Pages project response.")
+    if method == "DELETE" and not response_body:
+        return {}
     try:
         result = json.loads(response_body)
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise DeploymentFailure("Cloudflare returned an invalid Pages project response.") from None
     if not isinstance(result, dict) or result.get("success") is not True:
-        raise DeploymentFailure("Cloudflare rejected the Pages project setup request.")
+        raise DeploymentFailure("Cloudflare rejected the Pages project request.")
+    if method == "DELETE":
+        return {}
     project = result.get("result")
     if not isinstance(project, dict):
         raise DeploymentFailure("Cloudflare returned no Pages project details.")
@@ -632,6 +637,12 @@ def remove_pages_domain(project_name: str, hostname: str) -> None:
     )
 
 
+def delete_pages_project(project_name: str) -> None:
+    validated_project = validate_project_name(project_name)
+    account_id, token = cloudflare_api_credentials()
+    _pages_project_request("DELETE", validated_project, account_id, token)
+
+
 class DeploymentProvider(Protocol):
     def deploy(
         self,
@@ -649,6 +660,8 @@ class DeploymentProvider(Protocol):
     def get_domain(self, project_name: str, hostname: str) -> dict: ...
 
     def remove_domain(self, project_name: str, hostname: str) -> None: ...
+
+    def delete_site(self, project_name: str) -> None: ...
 
 
 class CloudflarePagesProvider:
@@ -679,6 +692,9 @@ class CloudflarePagesProvider:
 
     def remove_domain(self, project_name: str, hostname: str) -> None:
         remove_pages_domain(project_name, hostname)
+
+    def delete_site(self, project_name: str) -> None:
+        delete_pages_project(project_name)
 
 
 default_provider: DeploymentProvider = CloudflarePagesProvider()

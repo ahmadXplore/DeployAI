@@ -549,6 +549,15 @@ export default function Home() {
     }
   }
 
+  async function deleteLiveSite(projectId: string, pagesProjectName: string) {
+    const response = await apiFetch(
+      `${API_URL}/api/v1/projects/${projectId}/sites/${encodeURIComponent(pagesProjectName)}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw new Error(await readErrorDetail(response));
+    await refreshProjects();
+  }
+
   async function addDomain(
     projectId: string,
     pagesProjectName: string,
@@ -725,6 +734,7 @@ export default function Home() {
               onDownloadArtifact={downloadArtifact}
               onStartDeployment={startDeployment}
               onRollbackDeployment={rollbackDeployment}
+              onDeleteSite={deleteLiveSite}
               onAddDomain={addDomain}
               onVerifyDomain={verifyDomain}
               onDeleteDomain={deleteDomain}
@@ -896,6 +906,7 @@ export default function Home() {
                 setActiveView("projects");
                 setSelectedProjectId(id);
               }}
+              onDeleteSite={deleteLiveSite}
             />
           ) : (
             <SystemStatusView

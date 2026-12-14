@@ -244,6 +244,18 @@ class CloudflareDeploymentTests(unittest.TestCase):
         self.assertEqual(added["verification_status"], "pending")
         self.assertEqual(added["verification_data"]["txt_value"], "verify-token-123")
 
+    def test_deletes_cloudflare_pages_project_via_api(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"DEPLOYAI_CLOUDFLARE_API_TOKEN": "token", "DEPLOYAI_CLOUDFLARE_ACCOUNT_ID": "a" * 32},
+                clear=True,
+            ),
+            patch.object(cloudflare, "_pages_project_request", return_value={}) as request,
+        ):
+            cloudflare.delete_pages_project("my-site")
+        request.assert_called_once_with("DELETE", "my-site", "a" * 32, "token")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,7 @@ type ProjectWorkbenchProps = {
     environment: DeploymentEnvironment,
   ) => Promise<void>;
   onRollbackDeployment: (deploymentId: string) => Promise<void>;
+  onDeleteSite: (projectId: string, pagesProjectName: string) => Promise<void>;
   onAddDomain: (
     projectId: string,
     pagesProjectName: string,
@@ -72,6 +73,7 @@ export function ProjectWorkbench({
   onDownloadArtifact,
   onStartDeployment,
   onRollbackDeployment,
+  onDeleteSite,
   onAddDomain,
   onVerifyDomain,
   onDeleteDomain,
@@ -85,6 +87,9 @@ export function ProjectWorkbench({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [confirmSiteDelete, setConfirmSiteDelete] = useState<string | null>(null);
+  const [deletingSite, setDeletingSite] = useState<string | null>(null);
+  const [siteDeleteError, setSiteDeleteError] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const latestSucceededBuild = project.builds.find(
@@ -104,7 +109,29 @@ export function ProjectWorkbench({
   const hasActiveDeployment = allDeployments.some((d) =>
     ["queued", "running"].includes(d.status),
   );
-  const defaultPagesSiteName = allDeployments[0]?.project_name ?? "";
+  const liveSites = Array.from(
+    new Set(
+      allDeployments
+        .filter((d) => d.status === "succeeded" && d.deployment_url)
+        .map((d) => d.project_name),
+    ),
+  );
+  const defaultPagesSiteName = liveSites[0] ?? allDeployments[0]?.project_name ?? "";
+
+  async function handleConfirmDeleteSite(siteName: string) {
+    setDeletingSite(siteName);
+    setSiteDeleteError("");
+    try {
+      await onDeleteSite(project.id, siteName);
+      setConfirmSiteDelete(null);
+    } catch (reason) {
+      setSiteDeleteError(
+        reason instanceof Error ? reason.message : "Could not delete the Cloudflare site.",
+      );
+    } finally {
+      setDeletingSite(null);
+    }
+  }
 
   async function copyText(key: string, value: string) {
     await navigator.clipboard.writeText(value).catch(() => null);
@@ -546,9 +573,79 @@ export function ProjectWorkbench({
             <div className="panel-head">
               <div>
                 <h2 className="panel-title">Deployment History &amp; Rollback</h2>
-                <p className="panel-sub">Verified URLs, health checks, and one-click artifact rollback</p>
+                <p className="panel-sub">Verified URLs, health checks, rollback, and site takedown</p>
               </div>
             </div>
+
+            {siteDeleteError && (
+              <div className="banner banner-error" style={{ marginBottom: 12 }}>
+                {siteDeleteError}
+              </div>
+            )}
+
+            {liveSites.length > 0 && cloudflareStatus.configured && (
+              <div
+                style={{
+                  border: "1px solid var(--crimson-border)",
+                  background: "var(--crimson-soft)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "11px 13px",
+                  marginBottom: 14,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#991b1b" }}>
+                  Published Cloudflare Pages Sites
+                </div>
+                {liveSites.map((siteName) => (
+                  <div
+                    key={siteName}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <code className="mono" style={{ fontSize: 12, color: "var(--ink)" }}>
+                      https://{siteName}.pages.dev
+                    </code>
+                    {confirmSiteDelete === siteName ? (
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={deletingSite === siteName || hasActiveDeployment}
+                          onClick={() => void handleConfirmDeleteSite(siteName)}
+                        >
+                          {deletingSite === siteName ? "Deleting…" : "Confirm delete site"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={deletingSite === siteName}
+                          onClick={() => setConfirmSiteDelete(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={hasActiveDeployment}
+                        onClick={() => setConfirmSiteDelete(siteName)}
+                      >
+                        Delete live site
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {allDeployments.length === 0 ? (
               <p className="hint">No Cloudflare Pages deployments triggered for this project yet.</p>
@@ -580,6 +677,8 @@ export function ProjectWorkbench({
                               ? "badge-ok"
                               : deployment.status === "failed"
                               ? "badge-err"
+                              : deployment.status === "removed"
+                              ? "badge-muted"
                               : "badge-warn"
                           }`}
                         >
