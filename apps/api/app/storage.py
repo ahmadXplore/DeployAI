@@ -136,7 +136,12 @@ def _initialize_sqlite() -> None:
                 created_at TEXT NOT NULL,
                 source_filename TEXT,
                 source_path TEXT,
-                analysis_json TEXT
+                analysis_json TEXT,
+                repository_url TEXT,
+                default_branch TEXT,
+                last_commit_sha TEXT,
+                webhook_enabled INTEGER NOT NULL DEFAULT 0,
+                encrypted_webhook_secret TEXT
             )
             """
         )
@@ -167,7 +172,8 @@ def _initialize_sqlite() -> None:
                 artifact_path TEXT,
                 source_path TEXT,
                 analysis_json TEXT,
-                config_json TEXT
+                config_json TEXT,
+                commit_sha TEXT
             )
             """
         )
@@ -178,10 +184,19 @@ def _initialize_sqlite() -> None:
             connection.execute(
                 "ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-development-owner'"
             )
+        for column, col_type in (
+            ("repository_url", "TEXT"),
+            ("default_branch", "TEXT"),
+            ("last_commit_sha", "TEXT"),
+            ("webhook_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("encrypted_webhook_secret", "TEXT"),
+        ):
+            if column not in project_columns:
+                connection.execute(f"ALTER TABLE projects ADD COLUMN {column} {col_type}")
         build_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(builds)").fetchall()
         }
-        for column in ("source_path", "analysis_json", "config_json"):
+        for column in ("source_path", "analysis_json", "config_json", "commit_sha"):
             if column not in build_columns:
                 connection.execute(f"ALTER TABLE builds ADD COLUMN {column} TEXT")
         connection.execute(
@@ -270,6 +285,33 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS provider_connections (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                encrypted_token TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT 'Cloudflare Pages',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revoked_at TEXT,
+                UNIQUE(owner_id, provider)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                commit_sha TEXT,
+                received_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS audit_events (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -306,6 +348,12 @@ def _initialize_sqlite() -> None:
             "CREATE INDEX IF NOT EXISTS env_vars_project_created ON environment_variables(project_id, created_at DESC)"
         )
         connection.execute(
+            "CREATE INDEX IF NOT EXISTS provider_connections_owner ON provider_connections(owner_id, provider)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS webhook_deliveries_project ON webhook_deliveries(project_id, received_at DESC)"
+        )
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)"
         )
         _create_default_build_configs(connection)
@@ -322,7 +370,12 @@ def _initialize_postgres() -> None:
                 created_at TEXT NOT NULL,
                 source_filename TEXT,
                 source_path TEXT,
-                analysis_json TEXT
+                analysis_json TEXT,
+                repository_url TEXT,
+                default_branch TEXT,
+                last_commit_sha TEXT,
+                webhook_enabled INTEGER NOT NULL DEFAULT 0,
+                encrypted_webhook_secret TEXT
             )
             """,
             """
@@ -349,7 +402,8 @@ def _initialize_postgres() -> None:
                 artifact_path TEXT,
                 source_path TEXT,
                 analysis_json TEXT,
-                config_json TEXT
+                config_json TEXT,
+                commit_sha TEXT
             )
             """,
             """
@@ -434,10 +488,39 @@ def _initialize_postgres() -> None:
                 last_seen TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS provider_connections (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                encrypted_token TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT 'Cloudflare Pages',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revoked_at TEXT,
+                UNIQUE(owner_id, provider)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                commit_sha TEXT,
+                received_at TEXT NOT NULL
+            )
+            """,
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'local-development-owner'",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS repository_url TEXT",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_branch TEXT",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS last_commit_sha TEXT",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS webhook_enabled INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS encrypted_webhook_secret TEXT",
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS source_path TEXT",
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS analysis_json TEXT",
             "ALTER TABLE builds ADD COLUMN IF NOT EXISTS config_json TEXT",
+            "ALTER TABLE builds ADD COLUMN IF NOT EXISTS commit_sha TEXT",
             "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provider_deployment_id TEXT",
             "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS verification_status TEXT",
             "ALTER TABLE deployments ADD COLUMN IF NOT EXISTS http_status INTEGER",
@@ -448,6 +531,8 @@ def _initialize_postgres() -> None:
             "CREATE INDEX IF NOT EXISTS deployments_build_created ON deployments(build_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS domains_project_created ON domains(project_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS env_vars_project_created ON environment_variables(project_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS provider_connections_owner ON provider_connections(owner_id, provider)",
+            "CREATE INDEX IF NOT EXISTS webhook_deliveries_project ON webhook_deliveries(project_id, received_at DESC)",
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)",
         )
         for statement in statements:

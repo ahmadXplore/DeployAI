@@ -1,8 +1,10 @@
+import io
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -29,11 +31,30 @@ class RepositoryArchive:
     repository: str
     branch: str
     data: bytes
+    commit_sha: str | None = None
+
+    @property
+    def canonical_url(self) -> str:
+        return f"https://github.com/{self.owner}/{self.repository}"
 
     @property
     def filename(self) -> str:
         branch_part = re.sub(r"[^A-Za-z0-9_.-]", "-", self.branch)[:40]
         return f"github-{self.owner}-{self.repository}-{branch_part}.zip"[:120]
+
+
+def _extract_zipball_commit_sha(data: bytes) -> str | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for name in archive.namelist():
+                top = name.split("/", 1)[0]
+                match = re.search(r"-([0-9a-fA-F]{7,40})$", top)
+                if match:
+                    return match.group(1).lower()
+                break
+    except (zipfile.BadZipFile, OSError):
+        pass
+    return None
 
 
 class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -190,4 +211,10 @@ def download_public_repository(repository_url: str, branch: str | None = None) -
         MAX_ARCHIVE_BYTES,
         "The requested branch was not found in this public repository.",
     )
-    return RepositoryArchive(owner, repository, resolved_branch, archive_bytes)
+    return RepositoryArchive(
+        owner,
+        repository,
+        resolved_branch,
+        archive_bytes,
+        commit_sha=_extract_zipball_commit_sha(archive_bytes),
+    )

@@ -1,11 +1,14 @@
 "use client";
 
+import { FormEvent, useState } from "react";
+
 import { formatTimestamp } from "@/lib/api";
 import type {
   AIProvider,
   AIStatus,
   AuditEvent,
   CloudflareStatus,
+  ProviderConnection,
   WorkerStatus,
 } from "@/types/deployai";
 
@@ -13,6 +16,13 @@ type SystemStatusViewProps = {
   apiConnected: boolean;
   workerStatus: WorkerStatus;
   cloudflareStatus: CloudflareStatus;
+  providerConnections: ProviderConnection[];
+  onConnectCloudflare: (
+    accountId: string,
+    apiToken: string,
+    label: string,
+  ) => Promise<void>;
+  onRevokeConnection: (connectionId: string) => Promise<void>;
   aiStatus: AIStatus;
   aiProvider: AIProvider;
   onChangeAIProvider: (provider: AIProvider) => void;
@@ -24,12 +34,56 @@ export function SystemStatusView({
   apiConnected,
   workerStatus,
   cloudflareStatus,
+  providerConnections,
+  onConnectCloudflare,
+  onRevokeConnection,
   aiStatus,
   aiProvider,
   onChangeAIProvider,
   managedAuthEnabled,
   auditEvents,
 }: SystemStatusViewProps) {
+  const activeCf = providerConnections.find((item) => item.provider === "cloudflare") ?? null;
+  const [accountId, setAccountId] = useState(activeCf?.account_id ?? "");
+  const [apiToken, setApiToken] = useState("");
+  const [label, setLabel] = useState(activeCf?.label ?? "Personal Cloudflare");
+  const [showToken, setShowToken] = useState(false);
+  const [savingCf, setSavingCf] = useState(false);
+  const [cfError, setCfError] = useState("");
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  async function handleConnect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSavingCf(true);
+    setCfError("");
+    try {
+      await onConnectCloudflare(accountId.trim(), apiToken.trim(), label.trim());
+      setApiToken("");
+      setShowToken(false);
+    } catch (reason) {
+      setCfError(
+        reason instanceof Error ? reason.message : "Could not connect Cloudflare account.",
+      );
+    } finally {
+      setSavingCf(false);
+    }
+  }
+
+  async function handleRevoke(connectionId: string) {
+    setRevokingId(connectionId);
+    setCfError("");
+    try {
+      await onRevokeConnection(connectionId);
+      setConfirmRevokeId(null);
+    } catch (reason) {
+      setCfError(
+        reason instanceof Error ? reason.message : "Could not revoke Cloudflare connection.",
+      );
+    } finally {
+      setRevokingId(null);
+    }
+  }
   return (
     <div className="animate-in">
       <div className="page-head">
@@ -79,7 +133,11 @@ export function SystemStatusView({
                   cloudflareStatus.configured ? "badge-ok" : "badge-warn"
                 }`}
               >
-                {cloudflareStatus.configured ? "Configured" : "Not configured"}
+                {cloudflareStatus.configured
+                  ? cloudflareStatus.source === "byo"
+                    ? "Personal BYO Ready"
+                    : "Configured"
+                  : "Not configured"}
               </span>
             </div>
             <div className="kv-row">
@@ -148,6 +206,180 @@ export function SystemStatusView({
                 ? "Groq receives framework metadata and classified error signals only—never uploaded source code or raw build logs."
                 : "Ollama runs on localhost and receives sanitized build log excerpts without leaving your machine."}
             </span>
+          </div>
+        </div>
+      </div>
+
+      {/* BYO Cloudflare Provider Connection */}
+      <div className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">Bring Your Own Cloudflare Account</h2>
+            <p className="panel-sub">
+              Use your own Cloudflare Account ID and Pages: Edit API token (encrypted with Fernet AES) instead of shared host credentials
+            </p>
+          </div>
+          <span className={`badge ${activeCf ? "badge-ok" : "badge-muted"}`}>
+            {activeCf ? "BYO Active" : "Using Host Default"}
+          </span>
+        </div>
+
+        {cfError && (
+          <div className="banner banner-error" role="alert">
+            {cfError}
+          </div>
+        )}
+
+        <div className="wb-grid">
+          <form onSubmit={handleConnect}>
+            <div className="field">
+              <label className="field-label" htmlFor="cf-label">
+                Connection label
+              </label>
+              <input
+                id="cf-label"
+                className="input"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="Personal Cloudflare"
+                maxLength={80}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="cf-account-id">
+                Cloudflare Account ID
+                <span className="field-opt">32 HEX CHARS</span>
+              </label>
+              <input
+                id="cf-account-id"
+                className="input input-mono"
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                placeholder="32-character hexadecimal account ID"
+                pattern="[a-fA-F0-9]{32}"
+                maxLength={32}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="cf-api-token">
+                Cloudflare API Token (Pages: Edit)
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 20, padding: "0 4px", fontSize: 11 }}
+                  onClick={() => setShowToken((prev) => !prev)}
+                >
+                  {showToken ? "Hide" : "Show"}
+                </button>
+              </label>
+              <input
+                id="cf-api-token"
+                className="input input-mono"
+                type={showToken ? "text" : "password"}
+                value={apiToken}
+                onChange={(e) => setApiToken(e.target.value)}
+                placeholder={activeCf ? "Enter new token to rotate" : "Paste Cloudflare API token"}
+                minLength={10}
+                maxLength={512}
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="btn btn-signal"
+              style={{ width: "100%" }}
+              disabled={savingCf}
+            >
+              {savingCf
+                ? "Verifying with Cloudflare…"
+                : activeCf
+                ? "Update & verify BYO connection →"
+                : "Connect Cloudflare account →"}
+            </button>
+          </form>
+
+          <div>
+            {activeCf ? (
+              <div
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-md)",
+                  padding: 14,
+                  background: "var(--bg-canvas)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <strong style={{ fontSize: 14 }}>{activeCf.label}</strong>
+                  <span className="badge badge-ok">Verified</span>
+                </div>
+
+                <div className="kv-list" style={{ marginTop: 10 }}>
+                  <div className="kv-row">
+                    <span>Account ID</span>
+                    <code>{activeCf.account_id}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span>Stored Token</span>
+                    <code>{activeCf.masked_token}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span>Updated</span>
+                    <span className="tabular">{formatTimestamp(activeCf.updated_at)}</span>
+                  </div>
+                </div>
+
+                <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+                  {confirmRevokeId === activeCf.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={revokingId === activeCf.id}
+                        onClick={() => void handleRevoke(activeCf.id)}
+                      >
+                        {revokingId === activeCf.id ? "Revoking…" : "Confirm revoke"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={revokingId === activeCf.id}
+                        onClick={() => setConfirmRevokeId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => setConfirmRevokeId(activeCf.id)}
+                    >
+                      Revoke connection
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="empty-state" style={{ padding: "24px 16px" }}>
+                <h3>No personal Cloudflare connection</h3>
+                <p style={{ marginBottom: 0 }}>
+                  Connect your own Cloudflare Account ID and scoped <strong>Pages: Edit</strong> token so your sites publish to your own quota and account.
+                </p>
+              </div>
+            )}
           </div>
         </div>
       </div>

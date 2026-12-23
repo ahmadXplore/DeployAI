@@ -97,6 +97,7 @@ export type Build = {
   started_at?: string | null;
   finished_at?: string | null;
   error: string | null;
+  commit_sha?: string | null;
   cancel_requested: boolean;
   artifact_available: boolean;
   artifact_url: string | null;
@@ -115,7 +116,27 @@ export type WorkerStatus = {
 
 export type CloudflareStatus = {
   configured: boolean;
+  source?: "byo" | "server" | "none";
   message: string;
+};
+
+export type ProviderConnection = {
+  id: string;
+  provider: string;
+  account_id: string;
+  masked_token: string;
+  label: string;
+  created_at: string;
+  updated_at: string;
+  active: boolean;
+};
+
+export type WebhookActivationResult = {
+  project_id: string;
+  webhook_enabled: boolean;
+  webhook_path: string;
+  secret: string;
+  branch: string | null;
 };
 
 export type HealthResponse = {
@@ -135,6 +156,10 @@ export type Project = {
   builds: Build[];
   domains?: DomainRecord[];
   env_vars?: EnvVarRecord[];
+  repository_url?: string | null;
+  default_branch?: string | null;
+  last_commit_sha?: string | null;
+  webhook_enabled?: boolean;
 };
 
 export type WorkspaceView = "projects" | "builds" | "deployments" | "system";

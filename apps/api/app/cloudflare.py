@@ -42,24 +42,40 @@ class DeploymentFailure(Exception):
         self.log = log
 
 
-def cloudflare_status() -> dict:
-    token = os.environ.get("DEPLOYAI_CLOUDFLARE_API_TOKEN", "").strip()
-    account_id = os.environ.get("DEPLOYAI_CLOUDFLARE_ACCOUNT_ID", "").strip()
+def cloudflare_status(credentials: tuple[str, str] | None = None) -> dict:
+    if credentials is not None:
+        account_id, token = credentials[0].strip(), credentials[1].strip()
+        source = "byo"
+    else:
+        token = os.environ.get("DEPLOYAI_CLOUDFLARE_API_TOKEN", "").strip()
+        account_id = os.environ.get("DEPLOYAI_CLOUDFLARE_ACCOUNT_ID", "").strip()
+        source = "server"
     if not token or not account_id:
         return {
             "configured": False,
+            "source": "none",
             "message": (
                 "Set the Cloudflare Pages API token and account ID in the API and worker environments."
             ),
         }
     if not ACCOUNT_ID_PATTERN.fullmatch(account_id):
-        return {"configured": False, "message": "The Cloudflare account ID must be 32 hexadecimal characters."}
+        return {
+            "configured": False,
+            "source": source,
+            "message": "The Cloudflare account ID must be 32 hexadecimal characters.",
+        }
     if not shutil.which("wrangler"):
         return {
             "configured": False,
+            "source": source,
             "message": f"Install Wrangler {WRANGLER_VERSION} globally to enable Cloudflare Pages deployments.",
         }
-    return {"configured": True, "message": "Cloudflare Pages deployments are ready."}
+    message = (
+        "Personal Cloudflare Pages account is connected."
+        if source == "byo"
+        else "Cloudflare Pages deployments are ready."
+    )
+    return {"configured": True, "source": source, "message": message}
 
 
 def validate_project_name(project_name: str) -> str:
@@ -85,9 +101,12 @@ def validate_hostname(hostname: str) -> str:
     return cleaned
 
 
-def cloudflare_api_credentials() -> tuple[str, str]:
-    token = os.environ.get("DEPLOYAI_CLOUDFLARE_API_TOKEN", "").strip()
-    account_id = os.environ.get("DEPLOYAI_CLOUDFLARE_ACCOUNT_ID", "").strip()
+def cloudflare_api_credentials(credentials: tuple[str, str] | None = None) -> tuple[str, str]:
+    if credentials is not None:
+        account_id, token = credentials[0].strip(), credentials[1].strip()
+    else:
+        token = os.environ.get("DEPLOYAI_CLOUDFLARE_API_TOKEN", "").strip()
+        account_id = os.environ.get("DEPLOYAI_CLOUDFLARE_ACCOUNT_ID", "").strip()
     if not token or not account_id:
         raise DeploymentFailure(
             "Set the Cloudflare Pages API token and account ID in the API and worker environments."
@@ -95,6 +114,35 @@ def cloudflare_api_credentials() -> tuple[str, str]:
     if not ACCOUNT_ID_PATTERN.fullmatch(account_id):
         raise DeploymentFailure("The Cloudflare account ID must be 32 hexadecimal characters.")
     return account_id, token
+
+
+def verify_cloudflare_credentials(account_id: str, token: str) -> None:
+    resolved_account, resolved_token = cloudflare_api_credentials((account_id, token))
+    url = f"https://api.cloudflare.com/client/v4/accounts/{resolved_account}/pages/projects?per_page=1"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {resolved_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "DeployAI/0.3",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PAGES_API_TIMEOUT_SECONDS) as response:
+            body = response.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        raise DeploymentFailure(
+            f"Cloudflare rejected those credentials (HTTP {exc.code}). Verify the Account ID and Pages: Edit token."
+        ) from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise DeploymentFailure("Could not reach the Cloudflare Pages API to verify credentials.") from None
+    try:
+        parsed = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise DeploymentFailure("Cloudflare returned an invalid verification response.") from None
+    if not isinstance(parsed, dict) or parsed.get("success") is not True:
+        raise DeploymentFailure("Cloudflare rejected the provided Pages API token.")
 
 
 def _wrangler_entrypoint(executable: str) -> list[str]:
@@ -302,15 +350,15 @@ def deploy_artifact(
     build_id: str,
     heartbeat: Callable[[], None] | None = None,
     environment: str = PREVIEW_ENVIRONMENT,
+    credentials: tuple[str, str] | None = None,
 ) -> tuple[str, str]:
     validate_project_name(project_name)
     if environment not in {PREVIEW_ENVIRONMENT, PRODUCTION_ENVIRONMENT}:
         raise DeploymentFailure("Choose either a production or preview deployment.")
-    status = cloudflare_status()
+    status = cloudflare_status(credentials=credentials)
     if not status["configured"]:
         raise DeploymentFailure(status["message"])
-    account_id = os.environ["DEPLOYAI_CLOUDFLARE_ACCOUNT_ID"].strip()
-    token = os.environ["DEPLOYAI_CLOUDFLARE_API_TOKEN"].strip()
+    account_id, token = cloudflare_api_credentials(credentials=credentials)
     executable = shutil.which("wrangler")
     if not executable:
         raise DeploymentFailure("Wrangler is not installed.")
@@ -591,10 +639,14 @@ def _normalize_domain_record(project_name: str, hostname: str, raw: dict) -> dic
     }
 
 
-def add_pages_domain(project_name: str, hostname: str) -> dict:
+def add_pages_domain(
+    project_name: str,
+    hostname: str,
+    credentials: tuple[str, str] | None = None,
+) -> dict:
     validated_project = validate_project_name(project_name)
     validated_host = validate_hostname(hostname)
-    account_id, token = cloudflare_api_credentials()
+    account_id, token = cloudflare_api_credentials(credentials=credentials)
     _ensure_pages_project(validated_project, account_id, token)
     raw = _pages_domain_request(
         "POST",
@@ -606,10 +658,14 @@ def add_pages_domain(project_name: str, hostname: str) -> dict:
     return _normalize_domain_record(validated_project, validated_host, raw or {})
 
 
-def get_pages_domain(project_name: str, hostname: str) -> dict:
+def get_pages_domain(
+    project_name: str,
+    hostname: str,
+    credentials: tuple[str, str] | None = None,
+) -> dict:
     validated_project = validate_project_name(project_name)
     validated_host = validate_hostname(hostname)
-    account_id, token = cloudflare_api_credentials()
+    account_id, token = cloudflare_api_credentials(credentials=credentials)
     raw = _pages_domain_request(
         "GET",
         validated_project,
@@ -624,10 +680,14 @@ def get_pages_domain(project_name: str, hostname: str) -> dict:
     return _normalize_domain_record(validated_project, validated_host, raw)
 
 
-def remove_pages_domain(project_name: str, hostname: str) -> None:
+def remove_pages_domain(
+    project_name: str,
+    hostname: str,
+    credentials: tuple[str, str] | None = None,
+) -> None:
     validated_project = validate_project_name(project_name)
     validated_host = validate_hostname(hostname)
-    account_id, token = cloudflare_api_credentials()
+    account_id, token = cloudflare_api_credentials(credentials=credentials)
     _pages_domain_request(
         "DELETE",
         validated_project,
@@ -637,9 +697,12 @@ def remove_pages_domain(project_name: str, hostname: str) -> None:
     )
 
 
-def delete_pages_project(project_name: str) -> None:
+def delete_pages_project(
+    project_name: str,
+    credentials: tuple[str, str] | None = None,
+) -> None:
     validated_project = validate_project_name(project_name)
-    account_id, token = cloudflare_api_credentials()
+    account_id, token = cloudflare_api_credentials(credentials=credentials)
     _pages_project_request("DELETE", validated_project, account_id, token)
 
 

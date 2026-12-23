@@ -26,6 +26,8 @@ import type {
   DeploymentEnvironment,
   EnvVarScope,
   Project,
+  ProviderConnection,
+  WebhookActivationResult,
   WorkerStatus,
   WorkspaceView,
 } from "@/types/deployai";
@@ -40,6 +42,7 @@ const LOGOUT_EVENT_KEY = "deployai:logoutEvent";
 export default function Home() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [providerConnections, setProviderConnections] = useState<ProviderConnection[]>([]);
   const [activeView, setActiveView] = useState<WorkspaceView>("projects");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -141,6 +144,7 @@ export default function Home() {
   const wipeSensitiveWorkspaceState = useCallback(() => {
     setProjects([]);
     setAuditEvents([]);
+    setProviderConnections([]);
     setSelectedProjectId(null);
     setDrawerOpen(false);
     setAIResults({});
@@ -300,23 +304,33 @@ export default function Home() {
         }
 
         const healthResponse = await fetch(`${API_URL}/health`, { cache: "no-store" });
+        let fallbackCloudflare: CloudflareStatus = {
+          configured: false,
+          message: "Cloudflare status is unavailable.",
+        };
         if (healthResponse.ok) {
           const health = await healthResponse.json();
           setWorkerStatus(
             health.worker ?? { state: "offline", message: "Worker status is unavailable." },
           );
-          setCloudflareStatus(
-            health.cloudflare ?? {
-              configured: false,
-              message: "Cloudflare status is unavailable.",
-            },
-          );
+          fallbackCloudflare = health.cloudflare ?? fallbackCloudflare;
           setAIStatus(
             health.ai ?? {
               ollama: { configured: true, model: "llama3.2" },
               groq: { configured: false, model: "openai/gpt-oss-120b" },
             },
           );
+        }
+
+        const providerResponse = await apiFetch(`${API_URL}/api/v1/provider-connections`, {
+          cache: "no-store",
+        });
+        if (providerResponse.ok) {
+          const providerPayload = await providerResponse.json();
+          setProviderConnections(providerPayload.connections ?? []);
+          setCloudflareStatus(providerPayload.effective_cloudflare ?? fallbackCloudflare);
+        } else {
+          setCloudflareStatus(fallbackCloudflare);
         }
         setError("");
         if (manual) {
@@ -975,6 +989,81 @@ export default function Home() {
     });
   }
 
+  async function connectCloudflareAccount(
+    accountId: string,
+    apiToken: string,
+    label: string,
+  ) {
+    await withActionFeedback("Could not connect Cloudflare account", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/provider-connections/cloudflare`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, api_token: apiToken, label }),
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Cloudflare account connected",
+        message: `Personal Cloudflare credentials verified and encrypted for "${label}".`,
+      });
+      await refreshProjects();
+    });
+  }
+
+  async function revokeProviderConnection(connectionId: string) {
+    await withActionFeedback("Could not revoke connection", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/provider-connections/${connectionId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "Provider connection revoked",
+        message: "Personal Cloudflare credentials were revoked from your workspace.",
+      });
+      await refreshProjects();
+    });
+  }
+
+  async function enableGithubWebhook(projectId: string): Promise<WebhookActivationResult> {
+    return await withActionFeedback("Could not enable GitHub webhook", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/github/webhook`,
+        { method: "POST" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      const result: WebhookActivationResult = await response.json();
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "GitHub webhook ready",
+        message: `HMAC-SHA256 webhook enabled for branch "${result.branch ?? "main"}". Copy the generated secret from the Overview card.`,
+      });
+      await refreshProjects();
+      return result;
+    });
+  }
+
+  async function disableGithubWebhook(projectId: string) {
+    await withActionFeedback("Could not disable GitHub webhook", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/github/webhook`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "GitHub webhook disabled",
+        message: "Webhook auto-builds are now disabled and the previous secret was cleared.",
+      });
+      await refreshProjects();
+    });
+  }
+
   async function deleteProject(projectId: string) {
     const projectName =
       projects.find((item) => item.id === projectId)?.name ?? "Project";
@@ -1149,6 +1238,8 @@ export default function Home() {
               onDeleteDomain={deleteDomain}
               onSaveEnvVar={saveEnvVar}
               onDeleteEnvVar={deleteEnvVar}
+              onEnableWebhook={enableGithubWebhook}
+              onDisableWebhook={disableGithubWebhook}
               onDeleteProject={deleteProject}
               onRequestSummary={(id) =>
                 void requestAI(
@@ -1324,6 +1415,9 @@ export default function Home() {
               apiConnected={apiConnected}
               workerStatus={workerStatus}
               cloudflareStatus={cloudflareStatus}
+              providerConnections={providerConnections}
+              onConnectCloudflare={connectCloudflareAccount}
+              onRevokeConnection={revokeProviderConnection}
               aiStatus={aiStatus}
               aiProvider={aiProvider}
               onChangeAIProvider={setAIProvider}

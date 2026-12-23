@@ -753,14 +753,33 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
         _set_worker_status(state, message)
 
 
+def _load_owner_cloudflare_credentials(owner_id: str) -> tuple[str, str] | None:
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT account_id, encrypted_token
+            FROM provider_connections
+            WHERE owner_id = ? AND provider = 'cloudflare' AND revoked_at IS NULL
+            """,
+            (owner_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    token = decrypt_secret(row["encrypted_token"])
+    return row["account_id"], token
+
+
 def _run_deployment(deployment: Mapping[str, Any]) -> None:
     deployment_id = deployment["id"]
     try:
         with connect() as connection:
             row = connection.execute(
                 """
-                SELECT d.project_name, d.branch, d.build_id, b.status AS build_status, b.artifact_path
-                FROM deployments d JOIN builds b ON b.id = d.build_id
+                SELECT d.project_name, d.branch, d.build_id, b.status AS build_status,
+                       b.artifact_path, p.owner_id
+                FROM deployments d
+                JOIN builds b ON b.id = d.build_id
+                JOIN projects p ON p.id = b.project_id
                 WHERE d.id = ?
                 """,
                 (deployment_id,),
@@ -770,6 +789,7 @@ def _run_deployment(deployment: Mapping[str, Any]) -> None:
         artifact = Path(row["artifact_path"])
         if not artifact.is_file() or artifact.resolve().parent != ARTIFACTS_DIR.resolve():
             raise DeploymentFailure("The validated build artifact is missing or invalid.")
+        owner_creds = _load_owner_cloudflare_credentials(row["owner_id"])
 
         def heartbeat() -> None:
             _set_worker_status("ready", "Cloudflare Pages deployment is running.")
@@ -780,6 +800,7 @@ def _run_deployment(deployment: Mapping[str, Any]) -> None:
             row["build_id"],
             heartbeat=heartbeat,
             environment="production" if row["branch"] == "production" else "preview",
+            credentials=owner_creds,
         )
         verification = verify_deployment_url(url)
         verified_at = utc_now() if verification["verification_status"] == "verified" else None

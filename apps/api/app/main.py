@@ -1,6 +1,9 @@
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import uuid
@@ -35,6 +38,7 @@ from .cloudflare import (
     remove_pages_domain,
     validate_hostname,
     validate_project_name,
+    verify_cloudflare_credentials,
 )
 from .crypto import SecretCryptoError, decrypt_secret, encrypt_secret, mask_secret
 from .github_import import GitHubImportError, download_public_repository
@@ -104,6 +108,17 @@ class UpsertEnvVar(BaseModel):
     key: str = Field(min_length=1, max_length=128)
     value: str = Field(min_length=1, max_length=4096)
     environment: Literal["all", "production", "preview"] = "all"
+
+
+class UpsertCloudflareConnection(BaseModel):
+    account_id: str = Field(min_length=32, max_length=32)
+    api_token: str = Field(min_length=10, max_length=512)
+    label: str = Field(default="Personal Cloudflare", min_length=1, max_length=80)
+
+
+COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{7,40}$")
+ZERO_COMMIT_SHA = "0" * 40
+MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 
 
 ENV_VAR_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
@@ -206,7 +221,9 @@ def list_projects(owner_id: str = Depends(current_owner_id)) -> list[dict]:
     with connect() as connection:
         rows = connection.execute(
             """
-            SELECT id, name, created_at, source_filename, analysis_json FROM projects
+            SELECT id, name, created_at, source_filename, analysis_json,
+                   repository_url, default_branch, last_commit_sha, webhook_enabled
+            FROM projects
             WHERE owner_id = ? ORDER BY created_at DESC
             """,
             (owner_id,),
@@ -331,6 +348,10 @@ def _store_project_source(
     *,
     project_name: str | None = None,
     created_at: str | None = None,
+    repository_url: str | None = None,
+    default_branch: str | None = None,
+    last_commit_sha: str | None = None,
+    preserve_existing_config: bool = False,
 ) -> tuple[str, dict]:
     safe_filename = Path(filename.replace("\\", "/")).name[:120] or "project.zip"
     destination = UPLOADS_DIR / f"{project_id}-{uuid.uuid4()}.zip"
@@ -344,19 +365,35 @@ def _store_project_source(
                 updated = connection.execute(
                     """
                     UPDATE projects
-                    SET source_filename = ?, source_path = ?, analysis_json = ?
+                    SET source_filename = ?,
+                        source_path = ?,
+                        analysis_json = ?,
+                        repository_url = COALESCE(?, repository_url),
+                        default_branch = COALESCE(?, default_branch),
+                        last_commit_sha = COALESCE(?, last_commit_sha)
                     WHERE id = ? AND owner_id = ?
                     """,
-                    (safe_filename, str(destination), json.dumps(analysis), project_id, owner_id),
+                    (
+                        safe_filename,
+                        str(destination),
+                        json.dumps(analysis),
+                        repository_url,
+                        default_branch,
+                        last_commit_sha,
+                        project_id,
+                        owner_id,
+                    ),
                 )
                 if updated.rowcount != 1:
                     raise DatabaseIntegrityError("Project not found.")
             else:
                 connection.execute(
                     """
-                    INSERT INTO projects
-                        (id, owner_id, name, created_at, source_filename, source_path, analysis_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO projects (
+                        id, owner_id, name, created_at, source_filename, source_path,
+                        analysis_json, repository_url, default_branch, last_commit_sha
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         project_id,
@@ -366,29 +403,41 @@ def _store_project_source(
                         safe_filename,
                         str(destination),
                         json.dumps(analysis),
+                        repository_url,
+                        default_branch,
+                        last_commit_sha,
                     ),
                 )
-            connection.execute(
-                """
-                INSERT INTO build_configs
-                    (project_id, install_command, build_script, test_script, output_directory, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(project_id) DO UPDATE SET
-                    install_command = excluded.install_command,
-                    build_script = excluded.build_script,
-                    test_script = excluded.test_script,
-                    output_directory = excluded.output_directory,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    project_id,
-                    config["install_command"],
-                    config["build_script"],
-                    config["test_script"],
-                    config["output_directory"],
-                    utc_now(),
-                ),
-            )
+            existing_cfg = None
+            if preserve_existing_config:
+                existing_cfg = connection.execute(
+                    "SELECT * FROM build_configs WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+            if existing_cfg is None:
+                connection.execute(
+                    """
+                    INSERT INTO build_configs
+                        (project_id, install_command, build_script, test_script, output_directory, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id) DO UPDATE SET
+                        install_command = excluded.install_command,
+                        build_script = excluded.build_script,
+                        test_script = excluded.test_script,
+                        output_directory = excluded.output_directory,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        project_id,
+                        config["install_command"],
+                        config["build_script"],
+                        config["test_script"],
+                        config["output_directory"],
+                        utc_now(),
+                    ),
+                )
+            else:
+                config = dict(existing_cfg)
     except (OSError, DatabaseError, sqlite3.Error):
         temporary.unlink(missing_ok=True)
         destination.unlink(missing_ok=True)
@@ -468,6 +517,7 @@ def import_github_project(
 
     project_id = str(uuid.uuid4())
     created_at = utc_now()
+    repo_url = repository.canonical_url
     try:
         source_filename, config = _store_project_source(
             project_id,
@@ -477,6 +527,9 @@ def import_github_project(
             repository.filename,
             project_name=name,
             created_at=created_at,
+            repository_url=repo_url,
+            default_branch=repository.branch,
+            last_commit_sha=repository.commit_sha,
         )
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Could not store the GitHub repository archive.") from exc
@@ -491,6 +544,11 @@ def import_github_project(
         "build_config": config,
         "builds": [],
         "domains": [],
+        "env_vars": [],
+        "repository_url": repo_url,
+        "default_branch": repository.branch,
+        "last_commit_sha": repository.commit_sha,
+        "webhook_enabled": False,
     }
 
 
@@ -544,6 +602,102 @@ def update_build_config(
     return config
 
 
+def _owner_cloudflare_credentials(owner_id: str) -> tuple[str, str] | None:
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT account_id, encrypted_token
+            FROM provider_connections
+            WHERE owner_id = ? AND provider = 'cloudflare' AND revoked_at IS NULL
+            """,
+            (owner_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return row["account_id"], decrypt_secret(row["encrypted_token"])
+
+
+def _effective_cloudflare_status(owner_id: str) -> dict:
+    owner_creds = _owner_cloudflare_credentials(owner_id)
+    return (
+        cloudflare_status(credentials=owner_creds)
+        if owner_creds
+        else cloudflare_status()
+    )
+
+
+def _enqueue_build_locked(
+    connection,
+    project,
+    *,
+    commit_sha: str | None = None,
+) -> dict:
+    project_id = project["id"]
+    if not project["source_path"] or not project["analysis_json"]:
+        raise HTTPException(status_code=409, detail="Upload and analyze a project ZIP before building.")
+    analysis = json.loads(project["analysis_json"])
+    if not analysis.get("supported"):
+        raise HTTPException(status_code=422, detail="This project type is not supported by the build worker.")
+    source_path = Path(project["source_path"])
+    if not source_path.is_file():
+        raise HTTPException(status_code=409, detail="The uploaded project ZIP is missing.")
+    config = connection.execute(
+        "SELECT * FROM build_configs WHERE project_id = ?", (project_id,)
+    ).fetchone()
+    if config is None:
+        raise HTTPException(status_code=409, detail="Save a build plan before starting a build.")
+    active = connection.execute(
+        "SELECT id FROM builds WHERE project_id = ? AND status IN ('queued', 'running') LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    if active:
+        raise HTTPException(status_code=409, detail="This project already has a queued or running build.")
+    build_id = str(uuid.uuid4())
+    created_at = utc_now()
+    snapshot_path = BUILD_SOURCES_DIR / f"{build_id}.zip"
+    config_snapshot = {
+        "package_manager": analysis.get("package_manager"),
+        "install_command": config["install_command"],
+        "build_script": config["build_script"],
+        "test_script": config["test_script"],
+        "output_directory": config["output_directory"],
+    }
+    resolved_sha = commit_sha or (
+        project["last_commit_sha"] if "last_commit_sha" in project.keys() else None
+    )
+    try:
+        shutil.copyfile(source_path, snapshot_path)
+        connection.execute(
+            """
+            INSERT INTO builds
+                (id, project_id, status, created_at, source_path, analysis_json, config_json, commit_sha)
+            VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)
+            """,
+            (
+                build_id,
+                project_id,
+                created_at,
+                str(snapshot_path),
+                project["analysis_json"],
+                json.dumps(config_snapshot),
+                resolved_sha,
+            ),
+        )
+    except OSError as exc:
+        snapshot_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Could not create an immutable build snapshot.") from exc
+    except (DatabaseError, sqlite3.Error) as exc:
+        snapshot_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Could not save the queued build.") from exc
+    return {
+        "id": build_id,
+        "project_id": project_id,
+        "status": "queued",
+        "created_at": created_at,
+        "commit_sha": resolved_sha,
+    }
+
+
 @app.post("/api/v1/projects/{project_id}/builds", status_code=202)
 def create_build(project_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
     _initialize()
@@ -557,64 +711,7 @@ def create_build(project_id: str, owner_id: str = Depends(current_owner_id)) -> 
         ).fetchone()
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
-        if not project["source_path"] or not project["analysis_json"]:
-            raise HTTPException(status_code=409, detail="Upload and analyze a project ZIP before building.")
-        analysis = json.loads(project["analysis_json"])
-        if not analysis.get("supported"):
-            raise HTTPException(status_code=422, detail="This project type is not supported by the build worker.")
-        source_path = Path(project["source_path"])
-        if not source_path.is_file():
-            raise HTTPException(status_code=409, detail="The uploaded project ZIP is missing.")
-        config = connection.execute(
-            "SELECT * FROM build_configs WHERE project_id = ?", (project_id,)
-        ).fetchone()
-        if config is None:
-            raise HTTPException(status_code=409, detail="Save a build plan before starting a build.")
-        active = connection.execute(
-            "SELECT id FROM builds WHERE project_id = ? AND status IN ('queued', 'running') LIMIT 1",
-            (project_id,),
-        ).fetchone()
-        if active:
-            raise HTTPException(status_code=409, detail="This project already has a queued or running build.")
-        build_id = str(uuid.uuid4())
-        created_at = utc_now()
-        snapshot_path = BUILD_SOURCES_DIR / f"{build_id}.zip"
-        config_snapshot = {
-            "package_manager": analysis.get("package_manager"),
-            "install_command": config["install_command"],
-            "build_script": config["build_script"],
-            "test_script": config["test_script"],
-            "output_directory": config["output_directory"],
-        }
-        try:
-            shutil.copyfile(source_path, snapshot_path)
-            connection.execute(
-                """
-                INSERT INTO builds
-                    (id, project_id, status, created_at, source_path, analysis_json, config_json)
-                VALUES (?, ?, 'queued', ?, ?, ?, ?)
-                """,
-                (
-                    build_id,
-                    project_id,
-                    created_at,
-                    str(snapshot_path),
-                    project["analysis_json"],
-                    json.dumps(config_snapshot),
-                ),
-            )
-        except OSError as exc:
-            snapshot_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail="Could not create an immutable build snapshot.") from exc
-        except (DatabaseError, sqlite3.Error) as exc:
-            snapshot_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail="Could not save the queued build.") from exc
-    return {
-        "id": build_id,
-        "project_id": project_id,
-        "status": "queued",
-        "created_at": created_at,
-    }
+        return _enqueue_build_locked(connection, project)
 
 
 @app.get("/api/v1/builds/{build_id}")
@@ -782,7 +879,7 @@ def create_deployment(
         artifact = Path(build["artifact_path"])
         if not artifact.is_file() or artifact.resolve().parent != ARTIFACTS_DIR.resolve():
             raise HTTPException(status_code=409, detail="The validated build artifact is missing.")
-        configuration = cloudflare_status()
+        configuration = _effective_cloudflare_status(owner_id)
         if not configuration["configured"]:
             raise HTTPException(status_code=503, detail=configuration["message"])
         active = connection.execute(
@@ -854,7 +951,7 @@ def rollback_deployment(
                 status_code=409,
                 detail="The validated build artifact for rollback is missing.",
             )
-        configuration = cloudflare_status()
+        configuration = _effective_cloudflare_status(owner_id)
         if not configuration["configured"]:
             raise HTTPException(status_code=503, detail=configuration["message"])
 
@@ -970,8 +1067,12 @@ def delete_live_site(
                 detail="Wait for active deployments to finish before deleting this live site.",
             )
 
+    owner_creds = _owner_cloudflare_credentials(owner_id)
     try:
-        delete_pages_project(site_name)
+        if owner_creds:
+            delete_pages_project(site_name, credentials=owner_creds)
+        else:
+            delete_pages_project(site_name)
     except DeploymentFailure as exc:
         status_code = 503 if "token and account ID" in str(exc) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
@@ -1054,8 +1155,13 @@ def create_domain(
         if existing is not None:
             raise HTTPException(status_code=409, detail="This domain is already added to the project.")
 
+    owner_creds = _owner_cloudflare_credentials(owner_id)
     try:
-        registered = add_pages_domain(pages_project_name, hostname)
+        registered = (
+            add_pages_domain(pages_project_name, hostname, credentials=owner_creds)
+            if owner_creds
+            else add_pages_domain(pages_project_name, hostname)
+        )
     except DeploymentFailure as exc:
         status_code = 503 if "token and account ID" in str(exc) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
@@ -1121,8 +1227,17 @@ def verify_domain(
     if domain is None:
         raise HTTPException(status_code=404, detail="Domain not found.")
 
+    owner_creds = _owner_cloudflare_credentials(owner_id)
     try:
-        refreshed = get_pages_domain(domain["pages_project_name"], domain["hostname"])
+        refreshed = (
+            get_pages_domain(
+                domain["pages_project_name"],
+                domain["hostname"],
+                credentials=owner_creds,
+            )
+            if owner_creds
+            else get_pages_domain(domain["pages_project_name"], domain["hostname"])
+        )
     except DeploymentFailure as exc:
         status_code = 503 if "token and account ID" in str(exc) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
@@ -1185,8 +1300,16 @@ def delete_domain(
     if domain is None:
         raise HTTPException(status_code=404, detail="Domain not found.")
 
+    owner_creds = _owner_cloudflare_credentials(owner_id)
     try:
-        remove_pages_domain(domain["pages_project_name"], domain["hostname"])
+        if owner_creds:
+            remove_pages_domain(
+                domain["pages_project_name"],
+                domain["hostname"],
+                credentials=owner_creds,
+            )
+        else:
+            remove_pages_domain(domain["pages_project_name"], domain["hostname"])
     except DeploymentFailure as exc:
         status_code = 503 if "token and account ID" in str(exc) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
@@ -1376,6 +1499,385 @@ def delete_env_var(
     return {"deleted": True, "id": env_id}
 
 
+def _serialize_provider_connection(row) -> dict:
+    try:
+        masked = mask_secret(decrypt_secret(row["encrypted_token"]))
+    except SecretCryptoError:
+        masked = "••••"
+    return {
+        "id": row["id"],
+        "provider": row["provider"],
+        "account_id": row["account_id"],
+        "masked_token": masked,
+        "label": row["label"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "active": row["revoked_at"] is None,
+    }
+
+
+@app.get("/api/v1/provider-connections")
+def list_provider_connections(owner_id: str = Depends(current_owner_id)) -> dict:
+    _initialize()
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, provider, account_id, encrypted_token, label, created_at, updated_at, revoked_at
+            FROM provider_connections
+            WHERE owner_id = ? AND revoked_at IS NULL
+            ORDER BY updated_at DESC
+            """,
+            (owner_id,),
+        ).fetchall()
+    return {
+        "connections": [_serialize_provider_connection(row) for row in rows],
+        "effective_cloudflare": _effective_cloudflare_status(owner_id),
+    }
+
+
+@app.put("/api/v1/provider-connections/cloudflare")
+def upsert_cloudflare_connection(
+    payload: UpsertCloudflareConnection,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    account_id = payload.account_id.strip()
+    token = payload.api_token.strip()
+    label = payload.label.strip() or "Personal Cloudflare"
+    try:
+        verify_cloudflare_credentials(account_id, token)
+    except DeploymentFailure as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        encrypted = encrypt_secret(token)
+    except SecretCryptoError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    now = utc_now()
+    with connect() as connection:
+        existing = connection.execute(
+            "SELECT id FROM provider_connections WHERE owner_id = ? AND provider = 'cloudflare'",
+            (owner_id,),
+        ).fetchone()
+        if existing is None:
+            conn_id = str(uuid.uuid4())
+            connection.execute(
+                """
+                INSERT INTO provider_connections
+                    (id, owner_id, provider, account_id, encrypted_token, label, created_at, updated_at, revoked_at)
+                VALUES (?, ?, 'cloudflare', ?, ?, ?, ?, ?, NULL)
+                """,
+                (conn_id, owner_id, account_id, encrypted, label, now, now),
+            )
+        else:
+            conn_id = existing["id"]
+            connection.execute(
+                """
+                UPDATE provider_connections
+                SET account_id = ?, encrypted_token = ?, label = ?, updated_at = ?, revoked_at = NULL
+                WHERE id = ?
+                """,
+                (account_id, encrypted, label, now, conn_id),
+            )
+        record_audit_event(
+            connection,
+            owner_id,
+            "provider.connected",
+            metadata={"provider": "cloudflare", "account_id": account_id, "label": label},
+        )
+        saved = connection.execute(
+            """
+            SELECT id, provider, account_id, encrypted_token, label, created_at, updated_at, revoked_at
+            FROM provider_connections WHERE id = ?
+            """,
+            (conn_id,),
+        ).fetchone()
+    return _serialize_provider_connection(saved)
+
+
+@app.delete("/api/v1/provider-connections/{connection_id}")
+def revoke_provider_connection(
+    connection_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(connection_id):
+        raise HTTPException(status_code=404, detail="Provider connection not found.")
+    now = utc_now()
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT id, provider, account_id
+            FROM provider_connections
+            WHERE id = ? AND owner_id = ? AND revoked_at IS NULL
+            """,
+            (connection_id, owner_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider connection not found.")
+        connection.execute(
+            "UPDATE provider_connections SET revoked_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, connection_id),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "provider.revoked",
+            metadata={"provider": row["provider"], "account_id": row["account_id"]},
+        )
+    return {"revoked": True, "id": connection_id}
+
+
+@app.post("/api/v1/projects/{project_id}/github/webhook")
+def enable_github_webhook(
+    project_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    raw_secret = secrets.token_hex(32)
+    try:
+        encrypted = encrypt_secret(raw_secret)
+    except SecretCryptoError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id, repository_url, default_branch FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        if not project["repository_url"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Webhooks are only available for projects imported from a GitHub repository.",
+            )
+        connection.execute(
+            """
+            UPDATE projects
+            SET webhook_enabled = 1, encrypted_webhook_secret = ?
+            WHERE id = ? AND owner_id = ?
+            """,
+            (encrypted, project_id, owner_id),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "github_webhook.enabled",
+            project_id=project_id,
+            metadata={"repository_url": project["repository_url"], "branch": project["default_branch"]},
+        )
+    return {
+        "project_id": project_id,
+        "webhook_enabled": True,
+        "webhook_path": f"/api/v1/webhooks/github/{project_id}",
+        "secret": raw_secret,
+        "branch": project["default_branch"],
+    }
+
+
+@app.delete("/api/v1/projects/{project_id}/github/webhook")
+def disable_github_webhook(
+    project_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        connection.execute(
+            """
+            UPDATE projects
+            SET webhook_enabled = 0, encrypted_webhook_secret = NULL
+            WHERE id = ? AND owner_id = ?
+            """,
+            (project_id, owner_id),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "github_webhook.disabled",
+            project_id=project_id,
+        )
+    return {"webhook_enabled": False, "project_id": project_id}
+
+
+def _verify_github_signature(secret: str, body: bytes, header_signature: str | None) -> bool:
+    if not header_signature or not header_signature.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header_signature.strip())
+
+
+@app.post("/api/v1/webhooks/github/{project_id}", status_code=202)
+async def receive_github_webhook(project_id: str, request: Request) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Webhook endpoint not found.")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook payload exceeds 1 MB.")
+    raw_bytes = bytes(body)
+
+    with connect() as connection:
+        project = connection.execute(
+            """
+            SELECT id, owner_id, repository_url, default_branch, webhook_enabled, encrypted_webhook_secret
+            FROM projects WHERE id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+    if (
+        project is None
+        or not project["webhook_enabled"]
+        or not project["encrypted_webhook_secret"]
+        or not project["repository_url"]
+    ):
+        raise HTTPException(status_code=404, detail="Webhook endpoint not enabled.")
+
+    try:
+        webhook_secret = decrypt_secret(project["encrypted_webhook_secret"])
+    except SecretCryptoError as exc:
+        raise HTTPException(status_code=500, detail="Webhook secret could not be verified.") from exc
+
+    signature = request.headers.get("X-Hub-Signature-256")
+    if not _verify_github_signature(webhook_secret, raw_bytes, signature):
+        raise HTTPException(status_code=401, detail="Invalid GitHub webhook signature.")
+
+    delivery_id = (request.headers.get("X-GitHub-Delivery") or "").strip()[:128]
+    if not delivery_id:
+        raise HTTPException(status_code=400, detail="Missing X-GitHub-Delivery header.")
+    event_type = (request.headers.get("X-GitHub-Event") or "push").strip()[:64]
+
+    try:
+        payload = json.loads(raw_bytes) if raw_bytes else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.")
+
+    with connect() as connection:
+        seen = connection.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE delivery_id = ?",
+            (delivery_id,),
+        ).fetchone()
+        if seen is not None:
+            raise HTTPException(status_code=409, detail="Duplicate webhook delivery rejected.")
+
+    if event_type == "ping":
+        with connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO webhook_deliveries (delivery_id, project_id, event_type, commit_sha, received_at)
+                VALUES (?, ?, ?, NULL, ?)
+                """,
+                (delivery_id, project_id, event_type, utc_now()),
+            )
+        return {"ok": True, "event": "ping", "delivery_id": delivery_id}
+
+    if event_type != "push":
+        with connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO webhook_deliveries (delivery_id, project_id, event_type, commit_sha, received_at)
+                VALUES (?, ?, ?, NULL, ?)
+                """,
+                (delivery_id, project_id, event_type, utc_now()),
+            )
+        return {"ignored": True, "reason": f"Unhandled event '{event_type}'."}
+
+    ref = str(payload.get("ref") or "")
+    target_branch = project["default_branch"] or "main"
+    if ref != f"refs/heads/{target_branch}":
+        with connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO webhook_deliveries (delivery_id, project_id, event_type, commit_sha, received_at)
+                VALUES (?, ?, ?, NULL, ?)
+                """,
+                (delivery_id, project_id, event_type, utc_now()),
+            )
+        return {"ignored": True, "reason": f"Push ref '{ref}' does not match '{target_branch}'."}
+
+    after_sha = str(payload.get("after") or "").strip().lower()
+    if after_sha == ZERO_COMMIT_SHA:
+        return {"ignored": True, "reason": "Branch deletion event ignored."}
+    commit_sha = after_sha if COMMIT_SHA_PATTERN.fullmatch(after_sha) else None
+
+    try:
+        repository = download_public_repository(project["repository_url"], target_branch)
+        analysis = analyze_zip(repository.data)
+    except (GitHubImportError, ArchiveValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    final_sha = commit_sha or repository.commit_sha
+    _store_project_source(
+        project_id,
+        project["owner_id"],
+        repository.data,
+        analysis,
+        repository.filename,
+        repository_url=project["repository_url"],
+        default_branch=target_branch,
+        last_commit_sha=final_sha,
+        preserve_existing_config=True,
+    )
+
+    queued_build = None
+    with connect() as connection:
+        connection.begin_write()
+        connection.execute(
+            """
+            INSERT INTO webhook_deliveries (delivery_id, project_id, event_type, commit_sha, received_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (delivery_id, project_id, event_type, final_sha, utc_now()),
+        )
+        fresh_project = connection.execute(
+            "SELECT * FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE",
+            (project_id, project["owner_id"]),
+        ).fetchone()
+        if fresh_project and analysis.get("supported"):
+            try:
+                queued_build = _enqueue_build_locked(
+                    connection,
+                    fresh_project,
+                    commit_sha=final_sha,
+                )
+            except HTTPException:
+                queued_build = None
+        record_audit_event(
+            connection,
+            project["owner_id"],
+            "webhook.push_triggered",
+            project_id=project_id,
+            metadata={
+                "delivery_id": delivery_id,
+                "branch": target_branch,
+                "commit_sha": final_sha,
+                "build_id": queued_build["id"] if queued_build else None,
+            },
+        )
+    return {
+        "accepted": True,
+        "delivery_id": delivery_id,
+        "branch": target_branch,
+        "commit_sha": final_sha,
+        "build": queued_build,
+    }
+
+
 @app.get("/api/v1/builds/{build_id}/artifacts")
 def download_artifact(build_id: str, owner_id: str = Depends(current_owner_id)) -> FileResponse:
     if not _valid_project_id(build_id):
@@ -1451,6 +1953,10 @@ def _serialize_project(row) -> dict:
         ],
         "domains": [_serialize_domain(domain) for domain in domains],
         "env_vars": [_serialize_env_var(item) for item in env_vars],
+        "repository_url": row["repository_url"] if "repository_url" in row.keys() else None,
+        "default_branch": row["default_branch"] if "default_branch" in row.keys() else None,
+        "last_commit_sha": row["last_commit_sha"] if "last_commit_sha" in row.keys() else None,
+        "webhook_enabled": bool(row["webhook_enabled"]) if "webhook_enabled" in row.keys() else False,
     }
 
 
@@ -1510,6 +2016,7 @@ def _serialize_build(build, stages, deployments) -> dict:
         "finished_at": build["finished_at"],
         "cancel_requested": bool(build["cancel_requested"]),
         "error": build["error"],
+        "commit_sha": build["commit_sha"] if "commit_sha" in build.keys() else None,
         "artifact_available": artifact_available,
         "artifact_url": f"/api/v1/builds/{build['id']}/artifacts" if artifact_available else None,
         "deployments": [

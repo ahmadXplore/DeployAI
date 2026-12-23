@@ -2,7 +2,7 @@
 
 import { ChangeEvent, FormEvent, useEffect, useId, useState } from "react";
 
-import { formatFramework, formatRelativeDate, formatTimestamp } from "@/lib/api";
+import { API_URL, formatFramework, formatRelativeDate, formatTimestamp } from "@/lib/api";
 import type {
   AIProvider,
   AIStatus,
@@ -13,6 +13,7 @@ import type {
   EnvVarRecord,
   EnvVarScope,
   Project,
+  WebhookActivationResult,
   WorkbenchTab,
 } from "@/types/deployai";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -57,6 +58,8 @@ type ProjectWorkbenchProps = {
     environment: EnvVarScope,
   ) => Promise<void>;
   onDeleteEnvVar: (projectId: string, envId: string) => Promise<void>;
+  onEnableWebhook: (projectId: string) => Promise<WebhookActivationResult>;
+  onDisableWebhook: (projectId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onRequestSummary: (projectId: string) => void;
   onRequestDiagnosis: (buildId: string) => void;
@@ -88,6 +91,8 @@ export function ProjectWorkbench({
   onDeleteDomain,
   onSaveEnvVar,
   onDeleteEnvVar,
+  onEnableWebhook,
+  onDisableWebhook,
   onDeleteProject,
   onRequestSummary,
   onRequestDiagnosis,
@@ -102,6 +107,12 @@ export function ProjectWorkbench({
   const [deletingSite, setDeletingSite] = useState<string | null>(null);
   const [siteDeleteError, setSiteDeleteError] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [webhookError, setWebhookError] = useState("");
+  const [webhookSecretInfo, setWebhookSecretInfo] = useState<WebhookActivationResult | null>(
+    null,
+  );
+  const [confirmDisableWebhook, setConfirmDisableWebhook] = useState(false);
 
   const latestSucceededBuild = project.builds.find(
     (b) => b.status === "succeeded" && b.artifact_available,
@@ -186,6 +197,38 @@ export function ProjectWorkbench({
     }
   }
 
+  async function handleEnableWebhook() {
+    setWebhookBusy(true);
+    setWebhookError("");
+    try {
+      const result = await onEnableWebhook(project.id);
+      setWebhookSecretInfo(result);
+      setConfirmDisableWebhook(false);
+    } catch (reason) {
+      setWebhookError(
+        reason instanceof Error ? reason.message : "Could not configure GitHub webhook.",
+      );
+    } finally {
+      setWebhookBusy(false);
+    }
+  }
+
+  async function handleDisableWebhook() {
+    setWebhookBusy(true);
+    setWebhookError("");
+    try {
+      await onDisableWebhook(project.id);
+      setWebhookSecretInfo(null);
+      setConfirmDisableWebhook(false);
+    } catch (reason) {
+      setWebhookError(
+        reason instanceof Error ? reason.message : "Could not disable GitHub webhook.",
+      );
+    } finally {
+      setWebhookBusy(false);
+    }
+  }
+
   return (
     <div className="animate-in">
       {/* Workbench Header */}
@@ -232,6 +275,18 @@ export function ProjectWorkbench({
                 <span className="mono">#{project.id.slice(0, 8)}</span> ·{" "}
                 {project.source_filename ?? "No ZIP attached"} · Created{" "}
                 {formatRelativeDate(project.created_at)}
+                {project.repository_url && (
+                  <>
+                    {" "}
+                    ·{" "}
+                    <span className="mono">
+                      {project.default_branch ?? "main"}
+                      {project.last_commit_sha
+                        ? ` @ ${project.last_commit_sha.slice(0, 7)}`
+                        : ""}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -475,6 +530,131 @@ export function ProjectWorkbench({
                 </div>
               )}
             </div>
+
+            {project.repository_url && (
+              <div className="panel">
+                <div className="panel-head" style={{ marginBottom: 10 }}>
+                  <div>
+                    <h2 className="panel-title">GitHub Webhook Auto-Deploy</h2>
+                    <p className="panel-sub">
+                      Signed HMAC-SHA256 push trigger for{" "}
+                      <code className="mono">{project.default_branch ?? "main"}</code>
+                    </p>
+                  </div>
+                  <span
+                    className={`badge ${
+                      project.webhook_enabled ? "badge-ok" : "badge-muted"
+                    }`}
+                  >
+                    {project.webhook_enabled ? "Webhook Active" : "Disabled"}
+                  </span>
+                </div>
+
+                {webhookError && (
+                  <div className="banner banner-error" role="alert">
+                    {webhookError}
+                  </div>
+                )}
+
+                <div className="kv-list" style={{ marginBottom: 12 }}>
+                  <div className="kv-row">
+                    <span>Repository</span>
+                    <code>{project.repository_url}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span>Tracked commit</span>
+                    <code>
+                      {project.last_commit_sha ? project.last_commit_sha.slice(0, 12) : "—"}
+                    </code>
+                  </div>
+                  <div className="kv-row">
+                    <span>Payload URL</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <code>{`${API_URL}/api/v1/webhooks/github/${project.id}`}</code>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+                        onClick={() =>
+                          void copyText(
+                            "webhook-url",
+                            `${API_URL}/api/v1/webhooks/github/${project.id}`,
+                          )
+                        }
+                      >
+                        {copiedKey === "webhook-url" ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {webhookSecretInfo && webhookSecretInfo.project_id === project.id && (
+                  <div className="banner banner-success" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                    <strong style={{ fontSize: 12 }}>
+                      Copy your webhook secret now (shown once):
+                    </strong>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <code className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+                        {webhookSecretInfo.secret}
+                      </code>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void copyText("webhook-secret", webhookSecretInfo.secret)}
+                      >
+                        {copiedKey === "webhook-secret" ? "Copied" : "Copy secret"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-signal btn-sm"
+                    disabled={webhookBusy}
+                    onClick={() => void handleEnableWebhook()}
+                  >
+                    {webhookBusy
+                      ? "Configuring…"
+                      : project.webhook_enabled
+                      ? "Rotate webhook secret"
+                      : "Enable webhook"}
+                  </button>
+
+                  {project.webhook_enabled &&
+                    (confirmDisableWebhook ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={webhookBusy}
+                          onClick={() => void handleDisableWebhook()}
+                        >
+                          Confirm disable
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={webhookBusy}
+                          onClick={() => setConfirmDisableWebhook(false)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={webhookBusy}
+                        onClick={() => setConfirmDisableWebhook(true)}
+                      >
+                        Disable webhook
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
 
             <div className="panel" style={{ borderColor: "var(--crimson-border)" }}>
               <div className="panel-head" style={{ marginBottom: 8 }}>

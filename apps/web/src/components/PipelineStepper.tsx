@@ -149,6 +149,12 @@ export function PipelineStepper({
               {activeBuild.current_stage ? ` · ${formatStageName(activeBuild.current_stage)}` : ""}
             </span>
 
+            {activeBuild.commit_sha && (
+              <span className="badge badge-muted mono">
+                commit {activeBuild.commit_sha.slice(0, 7)}
+              </span>
+            )}
+
             {(activeBuild.status === "queued" || activeBuild.status === "running") &&
               !activeBuild.cancel_requested && (
                 <button
