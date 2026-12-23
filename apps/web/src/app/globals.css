@@ -1636,6 +1636,249 @@ pre,
   color: var(--ink-secondary);
 }
 
+/* System Prompt / Toast Viewport */
+.toast-viewport {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(440px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+/* Centered System Result / Error / Deletion Prompt Dialog */
+.prompt-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 19, 21, 0.52);
+  backdrop-filter: blur(2px);
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  animation: backdropFade 0.16s ease both;
+}
+
+.prompt-dialog {
+  width: min(440px, 100%);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  animation: fadeSlideUp 0.2s var(--ease-out) both;
+}
+
+.prompt-top-bar {
+  height: 4px;
+  background: var(--signal);
+}
+
+.prompt-success .prompt-top-bar {
+  background: var(--emerald);
+}
+
+.prompt-error .prompt-top-bar {
+  background: var(--crimson);
+}
+
+.prompt-warning .prompt-top-bar {
+  background: var(--amber);
+}
+
+.prompt-body {
+  padding: 20px 22px 22px;
+}
+
+.prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.prompt-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.prompt-icon-success {
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald);
+}
+
+.prompt-icon-error {
+  background: var(--crimson-soft);
+  border: 1px solid var(--crimson-border);
+  color: var(--crimson);
+}
+
+.prompt-icon-warning {
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+}
+
+.prompt-icon-info {
+  background: var(--signal-soft);
+  border: 1px solid var(--signal-border);
+  color: var(--signal);
+}
+
+.prompt-title {
+  margin: 14px 0 6px;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.prompt-message {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.prompt-actions {
+  margin-top: 20px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toast-card {
+  pointer-events: auto;
+  position: relative;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  animation: fadeSlideUp 0.22s var(--ease-out) both;
+}
+
+.toast-accent {
+  width: 4px;
+  flex-shrink: 0;
+  background: var(--signal);
+}
+
+.toast-success .toast-accent {
+  background: var(--emerald);
+}
+
+.toast-error .toast-accent {
+  background: var(--crimson);
+}
+
+.toast-warning .toast-accent {
+  background: var(--amber);
+}
+
+.toast-info .toast-accent {
+  background: var(--signal);
+}
+
+.toast-content {
+  flex: 1;
+  min-width: 0;
+  padding: 12px 13px;
+}
+
+.toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.toast-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.toast-dot-success {
+  background: var(--emerald);
+}
+
+.toast-dot-error {
+  background: var(--crimson);
+}
+
+.toast-dot-warning {
+  background: var(--amber);
+}
+
+.toast-dot-info {
+  background: var(--signal);
+}
+
+.toast-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.toast-close:hover {
+  background: var(--bg-inset);
+  color: var(--ink);
+}
+
+.toast-message {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.toast-actions {
+  margin-top: 9px;
+  display: flex;
+  gap: 8px;
+}
+
 /* Responsive */
 @media (max-width: 1020px) {
   .wb-grid {
@@ -1689,6 +1932,13 @@ pre,
   }
   .table-wrap {
     overflow-x: auto;
+  }
+  .toast-viewport {
+    top: 68px;
+    left: 12px;
+    right: 12px;
+    transform: none;
+    width: auto;
   }
 }
 

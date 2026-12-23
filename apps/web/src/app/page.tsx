@@ -8,7 +8,12 @@ import { DeploymentsView } from "@/components/DeploymentsView";
 import { ProjectCard } from "@/components/ProjectCard";
 import { ProjectWorkbench } from "@/components/ProjectWorkbench";
 import { Sidebar } from "@/components/Sidebar";
+import {
+  SystemPromptModal,
+  type SystemPromptData,
+} from "@/components/SystemPromptModal";
 import { SystemStatusView } from "@/components/SystemStatusView";
+import { ToastViewport, type ToastItem, type ToastTone } from "@/components/ToastViewport";
 import { Topbar } from "@/components/Topbar";
 import { API_URL, apiFetch, readErrorDetail } from "@/lib/api";
 import { authClient } from "@/lib/auth/client";
@@ -72,9 +77,65 @@ export default function Home() {
 
   const [userEmail, setUserEmail] = useState("");
   const [signingOut, setSigningOut] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [promptModal, setPromptModal] = useState<SystemPromptData | null>(null);
 
   const lastActivityRef = useRef<number>(Date.now());
   const loggingOutRef = useRef<boolean>(false);
+  const toastTimersRef = useRef<Record<string, number>>({});
+  const prevBuildStatusesRef = useRef<Record<string, string>>({});
+  const prevDeploymentStatusesRef = useRef<Record<string, string>>({});
+  const statusBaselineReadyRef = useRef<boolean>(false);
+  const apiErrorToastShownRef = useRef<boolean>(false);
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current[id];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete toastTimersRef.current[id];
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const notifyToast = useCallback(
+    (
+      tone: ToastTone,
+      title: string,
+      message: string,
+      options?: {
+        actionLabel?: string;
+        actionHref?: string;
+        onAction?: () => void;
+        durationMs?: number;
+      },
+    ) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const item: ToastItem = {
+        id,
+        tone,
+        title,
+        message,
+        actionLabel: options?.actionLabel,
+        actionHref: options?.actionHref,
+        onAction: options?.onAction,
+      };
+      setToasts((prev) => [...prev.slice(-4), item]);
+      const duration = options?.durationMs ?? (tone === "error" ? 9000 : 5500);
+      toastTimersRef.current[id] = window.setTimeout(() => {
+        dismissToast(id);
+      }, duration);
+    },
+    [dismissToast],
+  );
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(toastTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current = {};
+    };
+  }, []);
 
   const wipeSensitiveWorkspaceState = useCallback(() => {
     setProjects([]);
@@ -87,6 +148,15 @@ export default function Home() {
     setUserEmail("");
     setIdleRemainingSec(null);
     setError("");
+    for (const timer of Object.values(toastTimersRef.current)) {
+      window.clearTimeout(timer);
+    }
+    toastTimersRef.current = {};
+    setToasts([]);
+    setPromptModal(null);
+    prevBuildStatusesRef.current = {};
+    prevDeploymentStatusesRef.current = {};
+    statusBaselineReadyRef.current = false;
   }, []);
 
   const performLogout = useCallback(async () => {
@@ -126,6 +196,98 @@ export default function Home() {
           throw new Error(`Could not load projects (${response.status}).`);
         }
         const loaded: Project[] = await response.json();
+
+        const nextBuilds: Record<string, string> = {};
+        const nextDeployments: Record<string, string> = {};
+        const wasReady = statusBaselineReadyRef.current;
+
+        for (const project of loaded) {
+          for (const build of project.builds) {
+            nextBuilds[build.id] = build.status;
+            const prevStatus = prevBuildStatusesRef.current[build.id];
+            if (wasReady && prevStatus && ["queued", "running"].includes(prevStatus)) {
+              if (build.status === "succeeded") {
+                setPromptModal({
+                  tone: "success",
+                  badge: "Done",
+                  title: "Build succeeded",
+                  message: `${project.name} (#${build.id.slice(0, 8)}) finished and generated a deployable artifact.`,
+                  actionLabel: "Inspect project",
+                  onAction: () => {
+                    setActiveView("projects");
+                    setSelectedProjectId(project.id);
+                  },
+                });
+              } else if (build.status === "failed") {
+                setPromptModal({
+                  tone: "error",
+                  badge: "Error",
+                  title: "Build failed",
+                  message:
+                    build.error || `${project.name} build #${build.id.slice(0, 8)} failed.`,
+                  actionLabel: "Inspect logs",
+                  onAction: () => {
+                    setActiveView("projects");
+                    setSelectedProjectId(project.id);
+                  },
+                });
+              } else if (build.status === "cancelled") {
+                notifyToast(
+                  "info",
+                  "Build cancelled",
+                  `${project.name} build #${build.id.slice(0, 8)} was cancelled.`,
+                );
+              }
+            }
+
+            for (const deployment of build.deployments) {
+              nextDeployments[deployment.id] = deployment.status;
+              const prevDepStatus = prevDeploymentStatusesRef.current[deployment.id];
+              if (
+                wasReady &&
+                prevDepStatus &&
+                ["queued", "running"].includes(prevDepStatus)
+              ) {
+                if (deployment.status === "succeeded") {
+                  const healthNote =
+                    deployment.verification_status === "verified"
+                      ? ` Verified live (HTTP ${deployment.http_status ?? 200}).`
+                      : deployment.verification_status === "failed"
+                      ? " Warning: post-deploy health check failed."
+                      : "";
+                  setPromptModal({
+                    tone: deployment.verification_status === "failed" ? "warning" : "success",
+                    badge:
+                      deployment.verification_status === "failed" ? "Warning" : "Done",
+                    title: deployment.rollback_from_deployment_id
+                      ? "Rollback completed"
+                      : "Deployment live",
+                    message: `${deployment.project_name} (${deployment.branch}) published.${healthNote}`,
+                    actionLabel: deployment.deployment_url ? "Open site ↗" : undefined,
+                    actionHref: deployment.deployment_url ?? undefined,
+                  });
+                } else if (deployment.status === "failed") {
+                  setPromptModal({
+                    tone: "error",
+                    badge: "Error",
+                    title: deployment.rollback_from_deployment_id
+                      ? "Rollback failed"
+                      : "Deployment failed",
+                    message:
+                      deployment.error ||
+                      `${deployment.project_name} (${deployment.branch}) deployment failed.`,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        prevBuildStatusesRef.current = nextBuilds;
+        prevDeploymentStatusesRef.current = nextDeployments;
+        statusBaselineReadyRef.current = true;
+        apiErrorToastShownRef.current = false;
+
         setProjects(loaded);
         setApiConnected(true);
 
@@ -156,6 +318,14 @@ export default function Home() {
           );
         }
         setError("");
+        if (manual) {
+          notifyToast(
+            "info",
+            "Workspace synced",
+            `Loaded ${loaded.length} project${loaded.length === 1 ? "" : "s"}.`,
+            { durationMs: 3200 },
+          );
+        }
       } catch (reason) {
         const message =
           reason instanceof Error ? reason.message : "The DeployAI API is unavailable.";
@@ -168,11 +338,20 @@ export default function Home() {
         }
         setApiConnected(false);
         setError(message);
+        if (manual || !apiErrorToastShownRef.current) {
+          apiErrorToastShownRef.current = true;
+          setPromptModal({
+            tone: "error",
+            badge: "Error",
+            title: "Workspace sync error",
+            message,
+          });
+        }
       } finally {
         if (manual) setRefreshing(false);
       }
     },
-    [performLogout],
+    [notifyToast, performLogout],
   );
 
   // Verify session and enforce idle expiry before loading workspace data.
@@ -396,24 +575,52 @@ export default function Home() {
     });
   }, [projects, searchQuery, statusFilter]);
 
-  async function createZipProject(name: string, file: File | null) {
-    const createResponse = await apiFetch(`${API_URL}/api/v1/projects`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    if (!createResponse.ok) throw new Error(await readErrorDetail(createResponse));
-    const created: Project = await createResponse.json();
-    if (file) {
-      const uploadResponse = await apiFetch(
-        `${API_URL}/api/v1/projects/${created.id}/source?filename=${encodeURIComponent(file.name)}`,
-        { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
-      );
-      if (!uploadResponse.ok) throw new Error(await readErrorDetail(uploadResponse));
+  async function withActionFeedback<T>(
+    errorTitle: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await fn();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : errorTitle;
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: errorTitle,
+        message,
+      });
+      throw reason;
     }
-    await refreshProjects();
-    setActiveView("projects");
-    setSelectedProjectId(created.id);
+  }
+
+  async function createZipProject(name: string, file: File | null) {
+    await withActionFeedback("Could not create project", async () => {
+      const createResponse = await apiFetch(`${API_URL}/api/v1/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (!createResponse.ok) throw new Error(await readErrorDetail(createResponse));
+      const created: Project = await createResponse.json();
+      if (file) {
+        const uploadResponse = await apiFetch(
+          `${API_URL}/api/v1/projects/${created.id}/source?filename=${encodeURIComponent(file.name)}`,
+          { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
+        );
+        if (!uploadResponse.ok) throw new Error(await readErrorDetail(uploadResponse));
+      }
+      setActiveView("projects");
+      setSelectedProjectId(created.id);
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Project created",
+        message: file
+          ? `"${name}" created and analyzed from ${file.name}.`
+          : `"${name}" created in your workspace.`,
+      });
+      await refreshProjects();
+    });
   }
 
   async function importGitHubProject(
@@ -421,39 +628,63 @@ export default function Home() {
     repositoryUrl: string,
     branch: string,
   ) {
-    const importResponse = await apiFetch(`${API_URL}/api/v1/projects/github`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name,
-        repository_url: repositoryUrl,
-        branch: branch || null,
-      }),
+    await withActionFeedback("GitHub import failed", async () => {
+      const importResponse = await apiFetch(`${API_URL}/api/v1/projects/github`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          repository_url: repositoryUrl,
+          branch: branch || null,
+        }),
+      });
+      if (!importResponse.ok) throw new Error(await readErrorDetail(importResponse));
+      const created: Project = await importResponse.json();
+      setActiveView("projects");
+      setSelectedProjectId(created.id);
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "GitHub repository imported",
+        message: `"${name}" cloned and analyzed.`,
+      });
+      await refreshProjects();
     });
-    if (!importResponse.ok) throw new Error(await readErrorDetail(importResponse));
-    const created: Project = await importResponse.json();
-    await refreshProjects();
-    setActiveView("projects");
-    setSelectedProjectId(created.id);
   }
 
   async function uploadSource(projectId: string, file: File) {
-    const response = await apiFetch(
-      `${API_URL}/api/v1/projects/${projectId}/source?filename=${encodeURIComponent(file.name)}`,
-      { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
-    );
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
+    await withActionFeedback("Source upload failed", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/source?filename=${encodeURIComponent(file.name)}`,
+        { method: "PUT", headers: { "Content-Type": "application/zip" }, body: file },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Source archive updated",
+        message: `"${file.name}" uploaded and re-analyzed.`,
+      });
+      await refreshProjects();
+    });
   }
 
   async function saveBuildConfig(projectId: string, config: BuildConfig) {
-    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/build-config`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(config),
+    await withActionFeedback("Could not save build plan", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/build-config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(config),
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Build plan saved",
+        message: "Allowlisted commands and output directory updated.",
+      });
+      await refreshProjects();
     });
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
   }
 
   async function startBuild(projectId: string) {
@@ -464,9 +695,22 @@ export default function Home() {
         method: "POST",
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
+      notifyToast(
+        "info",
+        "Build queued",
+        "Isolated 6-stage container build started.",
+      );
       await refreshProjects();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not queue the build.");
+      const message =
+        reason instanceof Error ? reason.message : "Could not queue the build.";
+      setError(message);
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Could not start build",
+        message,
+      });
     } finally {
       setBuildingProject(null);
     }
@@ -478,9 +722,22 @@ export default function Home() {
         method: "POST",
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
+      notifyToast(
+        "info",
+        "Cancellation requested",
+        `Stopping build #${buildId.slice(0, 8)}…`,
+      );
       await refreshProjects();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not cancel the build.");
+      const message =
+        reason instanceof Error ? reason.message : "Could not cancel the build.";
+      setError(message);
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Could not cancel build",
+        message,
+      });
     }
   }
 
@@ -496,10 +753,22 @@ export default function Home() {
       link.download = `deployai-build-${buildId}.zip`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Artifact downloaded",
+        message: `Saved deployai-build-${buildId.slice(0, 8)}.zip.`,
+      });
     } catch (reason) {
-      setError(
-        reason instanceof Error ? reason.message : "Could not download the build artifact.",
-      );
+      const message =
+        reason instanceof Error ? reason.message : "Could not download the build artifact.";
+      setError(message);
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Download failed",
+        message,
+      });
     } finally {
       setDownloadingBuild(null);
     }
@@ -519,13 +788,24 @@ export default function Home() {
         body: JSON.stringify({ project_name: projectName, environment }),
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
+      notifyToast(
+        "info",
+        "Deployment queued",
+        `Publishing ${projectName} (${environment}) to Cloudflare Pages…`,
+      );
       await refreshProjects();
     } catch (reason) {
-      setError(
+      const message =
         reason instanceof Error
           ? reason.message
-          : "Could not queue the Cloudflare deployment.",
-      );
+          : "Could not queue the Cloudflare deployment.";
+      setError(message);
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Could not queue deployment",
+        message,
+      });
     } finally {
       setDeployingBuild(null);
     }
@@ -539,23 +819,42 @@ export default function Home() {
         method: "POST",
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
+      notifyToast(
+        "info",
+        "Rollback queued",
+        `Restoring deployment #${deploymentId.slice(0, 8)} to live production…`,
+      );
       await refreshProjects();
     } catch (reason) {
-      setError(
-        reason instanceof Error ? reason.message : "Could not queue deployment rollback.",
-      );
+      const message =
+        reason instanceof Error ? reason.message : "Could not queue deployment rollback.";
+      setError(message);
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Rollback failed",
+        message,
+      });
     } finally {
       setRollingBackId(null);
     }
   }
 
   async function deleteLiveSite(projectId: string, pagesProjectName: string) {
-    const response = await apiFetch(
-      `${API_URL}/api/v1/projects/${projectId}/sites/${encodeURIComponent(pagesProjectName)}`,
-      { method: "DELETE" },
-    );
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
+    await withActionFeedback("Live site deletion failed", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/sites/${encodeURIComponent(pagesProjectName)}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "Live site deleted",
+        message: `https://${pagesProjectName}.pages.dev has been deleted from Cloudflare Pages.`,
+      });
+      await refreshProjects();
+    });
   }
 
   async function addDomain(
@@ -563,40 +862,93 @@ export default function Home() {
     pagesProjectName: string,
     hostname: string,
   ) {
-    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/domains`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pages_project_name: pagesProjectName, hostname }),
+    await withActionFeedback("Could not add custom domain", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/domains`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pages_project_name: pagesProjectName, hostname }),
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Custom domain registered",
+        message: `Added ${hostname}. Configure the CNAME/TXT records shown on the page, then click Verify DNS.`,
+      });
+      await refreshProjects();
     });
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
   }
 
   async function verifyDomain(projectId: string, domainId: string) {
-    const response = await apiFetch(
-      `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}/verify`,
-      { method: "POST" },
-    );
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
+    await withActionFeedback("Domain verification failed", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}/verify`,
+        { method: "POST" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      const updated = await response.json();
+      if (updated.verification_status === "active") {
+        setPromptModal({
+          tone: "success",
+          badge: "Done",
+          title: "Custom domain active",
+          message: `${updated.hostname} is verified and active with SSL (${updated.ssl_status}).`,
+        });
+      } else if (updated.verification_status === "failed") {
+        setPromptModal({
+          tone: "error",
+          badge: "Error",
+          title: "Domain verification failed",
+          message:
+            updated.verification_error || `${updated.hostname} failed DNS verification.`,
+        });
+      } else {
+        notifyToast(
+          "info",
+          "DNS status refreshed",
+          `${updated.hostname}: ${updated.verification_status} (SSL: ${updated.ssl_status}).`,
+        );
+      }
+      await refreshProjects();
+    });
   }
 
   async function deleteDomain(projectId: string, domainId: string) {
-    const response = await apiFetch(
-      `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}`,
-      { method: "DELETE" },
-    );
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    await refreshProjects();
+    const project = projects.find((item) => item.id === projectId);
+    const domain = project?.domains?.find((item) => item.id === domainId);
+    await withActionFeedback("Domain removal failed", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/domains/${domainId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "Custom domain removed",
+        message: `"${domain?.hostname ?? "Custom domain"}" has been detached from Cloudflare Pages.`,
+      });
+      await refreshProjects();
+    });
   }
 
   async function deleteProject(projectId: string) {
-    const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}`, {
-      method: "DELETE",
+    const projectName =
+      projects.find((item) => item.id === projectId)?.name ?? "Project";
+    await withActionFeedback("Project deletion failed", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setSelectedProjectId(null);
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "Project deleted",
+        message: `"${projectName}" and all its builds, logs, and local artifacts were permanently deleted.`,
+      });
+      await refreshProjects();
     });
-    if (!response.ok) throw new Error(await readErrorDetail(response));
-    setSelectedProjectId(null);
-    await refreshProjects();
   }
 
   async function requestAI(
@@ -615,11 +967,25 @@ export default function Home() {
       if (!response.ok) throw new Error(await readErrorDetail(response));
       const payload = await response.json();
       setAIResults((prev) => ({ ...prev, [key]: payload[resultField] }));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: resultField === "summary" ? "AI summary ready" : "AI diagnosis ready",
+        message: `Generated using ${aiProvider === "ollama" ? "Local Ollama" : "Hosted Groq"}.`,
+      });
     } catch (reason) {
+      const message =
+        reason instanceof Error ? reason.message : "The AI request failed.";
       setAIErrors((prev) => ({
         ...prev,
-        [key]: reason instanceof Error ? reason.message : "The AI request failed.",
+        [key]: message,
       }));
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "AI request failed",
+        message,
+      });
     } finally {
       setAIBusyKey(null);
     }
@@ -928,6 +1294,12 @@ export default function Home() {
         onClose={() => setDrawerOpen(false)}
         onCreateZip={createZipProject}
         onImportGitHub={importGitHubProject}
+      />
+
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      <SystemPromptModal
+        prompt={promptModal}
+        onClose={() => setPromptModal(null)}
       />
     </div>
   );

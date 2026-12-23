@@ -828,6 +828,7 @@ function CustomDomainsTab({
   const [hostname, setHostname] = useState("");
   const [busy, setBusy] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
@@ -868,6 +869,7 @@ function CustomDomainsTab({
     setError("");
     try {
       await onDeleteDomain(projectId, domainId);
+      setConfirmRemoveId(null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not remove domain.");
     } finally {
@@ -999,14 +1001,35 @@ function CustomDomainsTab({
                     >
                       {verifyingId === domain.id ? "Checking…" : "Verify DNS"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      disabled={removingId === domain.id}
-                      onClick={() => void handleRemove(domain.id)}
-                    >
-                      {removingId === domain.id ? "Removing…" : "Remove"}
-                    </button>
+                    {confirmRemoveId === domain.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={removingId === domain.id}
+                          onClick={() => void handleRemove(domain.id)}
+                        >
+                          {removingId === domain.id ? "Removing…" : "Confirm"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={removingId === domain.id}
+                          onClick={() => setConfirmRemoveId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={removingId === domain.id}
+                        onClick={() => setConfirmRemoveId(domain.id)}
+                      >
+                        Remove
+                      </button>
+                    )}
                   </div>
                 </div>
 
