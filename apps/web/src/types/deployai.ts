@@ -68,6 +68,18 @@ export type DomainRecord = {
   verified_at: string | null;
 };
 
+export type EnvVarScope = "all" | "production" | "preview";
+
+export type EnvVarRecord = {
+  id: string;
+  project_id: string;
+  key: string;
+  masked_value: string;
+  environment: EnvVarScope;
+  created_at: string;
+  updated_at: string;
+};
+
 export type AuditEvent = {
   id: string;
   project_id: string | null;
@@ -122,7 +134,8 @@ export type Project = {
   build_config: BuildConfig | null;
   builds: Build[];
   domains?: DomainRecord[];
+  env_vars?: EnvVarRecord[];
 };
 
 export type WorkspaceView = "projects" | "builds" | "deployments" | "system";
-export type WorkbenchTab = "overview" | "pipeline" | "deployments" | "domains";
+export type WorkbenchTab = "overview" | "pipeline" | "deployments" | "domains" | "env";

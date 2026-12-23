@@ -10,6 +10,8 @@ import type {
   CloudflareStatus,
   DeploymentEnvironment,
   DomainRecord,
+  EnvVarRecord,
+  EnvVarScope,
   Project,
   WorkbenchTab,
 } from "@/types/deployai";
@@ -48,6 +50,13 @@ type ProjectWorkbenchProps = {
   ) => Promise<void>;
   onVerifyDomain: (projectId: string, domainId: string) => Promise<void>;
   onDeleteDomain: (projectId: string, domainId: string) => Promise<void>;
+  onSaveEnvVar: (
+    projectId: string,
+    key: string,
+    value: string,
+    environment: EnvVarScope,
+  ) => Promise<void>;
+  onDeleteEnvVar: (projectId: string, envId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onRequestSummary: (projectId: string) => void;
   onRequestDiagnosis: (buildId: string) => void;
@@ -77,6 +86,8 @@ export function ProjectWorkbench({
   onAddDomain,
   onVerifyDomain,
   onDeleteDomain,
+  onSaveEnvVar,
+  onDeleteEnvVar,
   onDeleteProject,
   onRequestSummary,
   onRequestDiagnosis,
@@ -103,6 +114,7 @@ export function ProjectWorkbench({
     })),
   );
   const domains: DomainRecord[] = project.domains ?? [];
+  const envVars: EnvVarRecord[] = project.env_vars ?? [];
   const liveBuild = project.builds.find((b) =>
     ["queued", "running"].includes(b.status),
   );
@@ -310,6 +322,18 @@ export function ProjectWorkbench({
             Custom Domains
             <span className="badge badge-muted tabular" style={{ padding: "1px 7px" }}>
               {domains.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "env"}
+            className={`wb-tab ${tab === "env" ? "active" : ""}`}
+            onClick={() => setTab("env")}
+          >
+            Environment Variables
+            <span className="badge badge-muted tabular" style={{ padding: "1px 7px" }}>
+              {envVars.length}
             </span>
           </button>
         </div>
@@ -795,6 +819,16 @@ export function ProjectWorkbench({
           onDeleteDomain={onDeleteDomain}
         />
       )}
+
+      {/* TAB 5: ENCRYPTED ENVIRONMENT VARIABLES */}
+      {tab === "env" && (
+        <EnvVarsTab
+          projectId={project.id}
+          envVars={envVars}
+          onSaveEnvVar={onSaveEnvVar}
+          onDeleteEnvVar={onDeleteEnvVar}
+        />
+      )}
     </div>
   );
 }
@@ -1074,6 +1108,239 @@ function CustomDomainsTab({
                     {domain.verification_error}
                   </div>
                 )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EnvVarsTab({
+  projectId,
+  envVars,
+  onSaveEnvVar,
+  onDeleteEnvVar,
+}: {
+  projectId: string;
+  envVars: EnvVarRecord[];
+  onSaveEnvVar: (
+    projectId: string,
+    key: string,
+    value: string,
+    environment: EnvVarScope,
+  ) => Promise<void>;
+  onDeleteEnvVar: (projectId: string, envId: string) => Promise<void>;
+}) {
+  const [keyName, setKeyName] = useState("");
+  const [value, setValue] = useState("");
+  const [showValue, setShowValue] = useState(false);
+  const [environment, setEnvironment] = useState<EnvVarScope>("all");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      await onSaveEnvVar(projectId, keyName.trim().toUpperCase(), value, environment);
+      setKeyName("");
+      setValue("");
+      setShowValue(false);
+    } catch (reason) {
+      setError(
+        reason instanceof Error ? reason.message : "Could not save environment variable.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDelete(envId: string) {
+    setRemovingId(envId);
+    setError("");
+    try {
+      await onDeleteEnvVar(projectId, envId);
+      setConfirmRemoveId(null);
+    } catch (reason) {
+      setError(
+        reason instanceof Error ? reason.message : "Could not remove environment variable.",
+      );
+    } finally {
+      setRemovingId(null);
+    }
+  }
+
+  return (
+    <div className="wb-grid animate-in">
+      <div className="panel">
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">Add Build Variable</h2>
+            <p className="panel-sub">
+              Encrypted at rest with Fernet AES and scrubbed automatically from build logs
+            </p>
+          </div>
+        </div>
+
+        {error && (
+          <div className="banner banner-error" role="alert">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit}>
+          <div className="field">
+            <label className="field-label" htmlFor="env-var-key">
+              Variable Key
+              <span className="field-opt">UPPERCASE + UNDERSCORES</span>
+            </label>
+            <input
+              id="env-var-key"
+              className="input input-mono"
+              value={keyName}
+              onChange={(event) => setKeyName(event.target.value.toUpperCase())}
+              placeholder="e.g. VITE_API_URL"
+              pattern="[A-Z_][A-Z0-9_]{0,127}"
+              maxLength={128}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="env-var-value">
+              Secret Value
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ height: 20, padding: "0 4px", fontSize: 11 }}
+                onClick={() => setShowValue((prev) => !prev)}
+              >
+                {showValue ? "Hide" : "Show"}
+              </button>
+            </label>
+            <input
+              id="env-var-value"
+              className="input input-mono"
+              type={showValue ? "text" : "password"}
+              value={value}
+              onChange={(event) => setValue(event.target.value)}
+              placeholder="Enter secret or config value"
+              maxLength={4096}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="env-var-scope">
+              Environment Scope
+            </label>
+            <select
+              id="env-var-scope"
+              className="select"
+              value={environment}
+              onChange={(event) => setEnvironment(event.target.value as EnvVarScope)}
+            >
+              <option value="all">All builds (default)</option>
+              <option value="production">Production only</option>
+              <option value="preview">Preview only</option>
+            </select>
+          </div>
+
+          <div className="banner banner-info" style={{ marginBottom: 16 }}>
+            <span style={{ fontSize: 12 }}>
+              Values are write-once in the dashboard, injected only via disposable container{" "}
+              <code>--env-file</code> flags during builds, and replaced with{" "}
+              <code>[REDACTED]</code> in captured logs.
+            </span>
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-signal"
+            style={{ width: "100%" }}
+            disabled={saving}
+          >
+            {saving ? "Encrypting & saving…" : "Save encrypted variable →"}
+          </button>
+        </form>
+      </div>
+
+      <div className="panel">
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">Configured Variables</h2>
+            <p className="panel-sub">Plaintext values are never returned to the browser</p>
+          </div>
+          <span className="badge badge-muted tabular">{envVars.length} stored</span>
+        </div>
+
+        {envVars.length === 0 ? (
+          <p className="hint">No environment variables configured for this project yet.</p>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {envVars.map((item) => (
+              <div
+                key={item.id}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "12px 14px",
+                  background: "var(--bg-canvas)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <code className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
+                      {item.key}
+                    </code>
+                    <span className="badge badge-signal mono">{item.environment}</span>
+                  </div>
+                  <div className="hint mono" style={{ marginTop: 4 }}>
+                    Value: {item.masked_value} · Updated {formatTimestamp(item.updated_at)}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 6 }}>
+                  {confirmRemoveId === item.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={removingId === item.id}
+                        onClick={() => void handleDelete(item.id)}
+                      >
+                        {removingId === item.id ? "Removing…" : "Confirm"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={removingId === item.id}
+                        onClick={() => setConfirmRemoveId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={removingId === item.id}
+                      onClick={() => setConfirmRemoveId(item.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

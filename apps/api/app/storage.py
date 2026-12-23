@@ -256,6 +256,20 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS environment_variables (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                encrypted_value TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT 'all',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, key, environment)
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS audit_events (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -287,6 +301,9 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS domains_project_created ON domains(project_id, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS env_vars_project_created ON environment_variables(project_id, created_at DESC)"
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)"
@@ -388,6 +405,18 @@ def _initialize_postgres() -> None:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS environment_variables (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                encrypted_value TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT 'all',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, key, environment)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS audit_events (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -418,6 +447,7 @@ def _initialize_postgres() -> None:
             "CREATE INDEX IF NOT EXISTS projects_owner_created ON projects(owner_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS deployments_build_created ON deployments(build_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS domains_project_created ON domains(project_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS env_vars_project_created ON environment_variables(project_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)",
         )
         for statement in statements:

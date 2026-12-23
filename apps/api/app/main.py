@@ -36,6 +36,7 @@ from .cloudflare import (
     validate_hostname,
     validate_project_name,
 )
+from .crypto import SecretCryptoError, decrypt_secret, encrypt_secret, mask_secret
 from .github_import import GitHubImportError, download_public_repository
 from .storage import (
     ARTIFACTS_DIR,
@@ -97,6 +98,54 @@ class CreateDomain(BaseModel):
 
 class AIRequest(BaseModel):
     provider: Literal["ollama", "groq"]
+
+
+class UpsertEnvVar(BaseModel):
+    key: str = Field(min_length=1, max_length=128)
+    value: str = Field(min_length=1, max_length=4096)
+    environment: Literal["all", "production", "preview"] = "all"
+
+
+ENV_VAR_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
+RESERVED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "PWD",
+        "CI",
+        "NODE_OPTIONS",
+        "NODE_ENV",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "COREPACK_HOME",
+        "COREPACK_ENABLE_DOWNLOAD_PROMPT",
+        "NPM_CONFIG_CACHE",
+    }
+)
+MAX_ENV_VARS_PER_PROJECT = 50
+
+
+def _validate_env_var_input(key: str, value: str) -> tuple[str, str]:
+    normalized_key = key.strip()
+    if not ENV_VAR_KEY_PATTERN.fullmatch(normalized_key):
+        raise HTTPException(
+            status_code=400,
+            detail="Variable keys must use uppercase letters, numbers, and underscores, starting with a letter or underscore.",
+        )
+    if normalized_key.upper() in RESERVED_ENV_KEYS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{normalized_key}' is reserved by the isolated build container.",
+        )
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise HTTPException(
+            status_code=400,
+            detail="Variable values cannot contain newlines or null bytes.",
+        )
+    return normalized_key, value
 
 
 def _initialize() -> None:
@@ -1180,6 +1229,153 @@ def list_audit_events(owner_id: str = Depends(current_owner_id)) -> list[dict]:
     ]
 
 
+@app.get("/api/v1/projects/{project_id}/env-vars")
+def list_env_vars(
+    project_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> list[dict]:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        rows = connection.execute(
+            """
+            SELECT id, project_id, key, encrypted_value, environment, created_at, updated_at
+            FROM environment_variables
+            WHERE project_id = ?
+            ORDER BY key ASC, environment ASC
+            """,
+            (project_id,),
+        ).fetchall()
+    return [_serialize_env_var(row) for row in rows]
+
+
+@app.put("/api/v1/projects/{project_id}/env-vars")
+def upsert_env_var(
+    project_id: str,
+    payload: UpsertEnvVar,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    normalized_key, clean_value = _validate_env_var_input(payload.key, payload.value)
+    try:
+        encrypted = encrypt_secret(clean_value)
+    except SecretCryptoError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    now = utc_now()
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+            (project_id, owner_id),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        existing = connection.execute(
+            """
+            SELECT id FROM environment_variables
+            WHERE project_id = ? AND key = ? AND environment = ?
+            """,
+            (project_id, normalized_key, payload.environment),
+        ).fetchone()
+        if existing is None:
+            count_row = connection.execute(
+                "SELECT COUNT(*) AS count FROM environment_variables WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if count_row and int(count_row["count"]) >= MAX_ENV_VARS_PER_PROJECT:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"A project can store at most {MAX_ENV_VARS_PER_PROJECT} environment variables.",
+                )
+            env_id = str(uuid.uuid4())
+            connection.execute(
+                """
+                INSERT INTO environment_variables
+                    (id, project_id, key, encrypted_value, environment, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    env_id,
+                    project_id,
+                    normalized_key,
+                    encrypted,
+                    payload.environment,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            env_id = existing["id"]
+            connection.execute(
+                """
+                UPDATE environment_variables
+                SET encrypted_value = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (encrypted, now, env_id),
+            )
+        record_audit_event(
+            connection,
+            owner_id,
+            "env_var.updated",
+            project_id=project_id,
+            metadata={"key": normalized_key, "environment": payload.environment},
+        )
+        saved = connection.execute(
+            """
+            SELECT id, project_id, key, encrypted_value, environment, created_at, updated_at
+            FROM environment_variables
+            WHERE id = ?
+            """,
+            (env_id,),
+        ).fetchone()
+    return _serialize_env_var(saved)
+
+
+@app.delete("/api/v1/projects/{project_id}/env-vars/{env_id}")
+def delete_env_var(
+    project_id: str,
+    env_id: str,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    if not _valid_project_id(project_id) or not _valid_project_id(env_id):
+        raise HTTPException(status_code=404, detail="Environment variable not found.")
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT ev.id, ev.key, ev.environment
+            FROM environment_variables ev
+            JOIN projects p ON p.id = ev.project_id
+            WHERE ev.id = ? AND ev.project_id = ? AND p.owner_id = ?
+            """,
+            (env_id, project_id, owner_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Environment variable not found.")
+        connection.execute(
+            "DELETE FROM environment_variables WHERE id = ? AND project_id = ?",
+            (env_id, project_id),
+        )
+        record_audit_event(
+            connection,
+            owner_id,
+            "env_var.deleted",
+            project_id=project_id,
+            metadata={"key": row["key"], "environment": row["environment"]},
+        )
+    return {"deleted": True, "id": env_id}
+
+
 @app.get("/api/v1/builds/{build_id}/artifacts")
 def download_artifact(build_id: str, owner_id: str = Depends(current_owner_id)) -> FileResponse:
     if not _valid_project_id(build_id):
@@ -1233,6 +1429,15 @@ def _serialize_project(row) -> dict:
             "SELECT * FROM domains WHERE project_id = ? ORDER BY created_at DESC",
             (row["id"],),
         ).fetchall()
+        env_vars = connection.execute(
+            """
+            SELECT id, project_id, key, encrypted_value, environment, created_at, updated_at
+            FROM environment_variables
+            WHERE project_id = ?
+            ORDER BY key ASC, environment ASC
+            """,
+            (row["id"],),
+        ).fetchall()
     return {
         "id": row["id"],
         "name": row["name"],
@@ -1245,6 +1450,23 @@ def _serialize_project(row) -> dict:
             for build in builds
         ],
         "domains": [_serialize_domain(domain) for domain in domains],
+        "env_vars": [_serialize_env_var(item) for item in env_vars],
+    }
+
+
+def _serialize_env_var(row) -> dict:
+    try:
+        masked = mask_secret(decrypt_secret(row["encrypted_value"]))
+    except SecretCryptoError:
+        masked = "••••"
+    return {
+        "id": row["id"],
+        "project_id": row["project_id"],
+        "key": row["key"],
+        "masked_value": masked,
+        "environment": row["environment"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
     }
 
 

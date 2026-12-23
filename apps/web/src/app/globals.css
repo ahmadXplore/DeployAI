@@ -966,7 +966,8 @@ pre,
 
 .workbench-tabs {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 4px 20px;
   border-top: 1px solid var(--border);
   margin: 0 -22px;
   padding: 0 22px;

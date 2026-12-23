@@ -24,6 +24,7 @@ import type {
   BuildConfig,
   CloudflareStatus,
   DeploymentEnvironment,
+  EnvVarScope,
   Project,
   WorkerStatus,
   WorkspaceView,
@@ -932,6 +933,48 @@ export default function Home() {
     });
   }
 
+  async function saveEnvVar(
+    projectId: string,
+    key: string,
+    value: string,
+    environment: EnvVarScope,
+  ) {
+    await withActionFeedback("Could not save environment variable", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/env-vars`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, value, environment }),
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Environment variable saved",
+        message: `${key} (${environment}) encrypted and stored for builds.`,
+      });
+      await refreshProjects();
+    });
+  }
+
+  async function deleteEnvVar(projectId: string, envId: string) {
+    const project = projects.find((item) => item.id === projectId);
+    const existing = project?.env_vars?.find((item) => item.id === envId);
+    await withActionFeedback("Could not remove environment variable", async () => {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects/${projectId}/env-vars/${envId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      setPromptModal({
+        tone: "success",
+        badge: "Deleted",
+        title: "Environment variable removed",
+        message: `"${existing?.key ?? "Variable"}" was permanently deleted.`,
+      });
+      await refreshProjects();
+    });
+  }
+
   async function deleteProject(projectId: string) {
     const projectName =
       projects.find((item) => item.id === projectId)?.name ?? "Project";
@@ -1104,6 +1147,8 @@ export default function Home() {
               onAddDomain={addDomain}
               onVerifyDomain={verifyDomain}
               onDeleteDomain={deleteDomain}
+              onSaveEnvVar={saveEnvVar}
+              onDeleteEnvVar={deleteEnvVar}
               onDeleteProject={deleteProject}
               onRequestSummary={(id) =>
                 void requestAI(

@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 import os
 import re
 import zipfile
@@ -28,7 +29,14 @@ SECRET_PATTERNS = (
 EXCLUDED_DIRECTORIES = {".git", "node_modules", ".next", ".deployai"}
 
 
-def sanitize_log(text: str) -> str:
+def sanitize_log(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    secrets = sorted(
+        {secret for secret in extra_secrets if secret and len(secret) >= 3},
+        key=len,
+        reverse=True,
+    )
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     encoded = text.encode("utf-8", errors="replace")

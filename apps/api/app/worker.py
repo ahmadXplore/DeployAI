@@ -10,13 +10,14 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .analyzer import ArchiveValidationError, analyze_zip
 from .build_files import MAX_LOG_BYTES, create_artifact, extract_project, sanitize_log
 from .cloudflare import DeploymentFailure, deploy_artifact, verify_deployment_url
+from .crypto import SecretCryptoError, decrypt_secret
 from .storage import ARTIFACTS_DIR, WORKSPACES_DIR, connect, initialize, utc_now
 
 
@@ -207,6 +208,7 @@ def _finish_stage(
     log_text: str = "",
     exit_code: int | None = None,
     error: str | None = None,
+    extra_secrets: Iterable[str] = (),
 ) -> None:
     with connect() as connection:
         connection.execute(
@@ -218,8 +220,8 @@ def _finish_stage(
                 status,
                 utc_now(),
                 exit_code,
-                sanitize_log(log_text),
-                sanitize_log(error) if error else None,
+                sanitize_log(log_text, extra_secrets=extra_secrets),
+                sanitize_log(error, extra_secrets=extra_secrets) if error else None,
                 build_id,
                 stage,
             ),
@@ -231,7 +233,13 @@ def _skip_stage(build_id: str, stage: str, reason: str) -> None:
     _finish_stage(build_id, stage, "skipped", reason)
 
 
-def _update_build(build_id: str, status: str, error: str | None = None, artifact_path: str | None = None) -> None:
+def _update_build(
+    build_id: str,
+    status: str,
+    error: str | None = None,
+    artifact_path: str | None = None,
+    extra_secrets: Iterable[str] = (),
+) -> None:
     with connect() as connection:
         connection.execute(
             """
@@ -239,13 +247,59 @@ def _update_build(build_id: str, status: str, error: str | None = None, artifact
                 error = ?, artifact_path = COALESCE(?, artifact_path)
             WHERE id = ?
             """,
-            (status, utc_now(), sanitize_log(error) if error else None, artifact_path, build_id),
+            (
+                status,
+                utc_now(),
+                sanitize_log(error, extra_secrets=extra_secrets) if error else None,
+                artifact_path,
+                build_id,
+            ),
         )
 
 
-def _docker_command(build_id: str, workspace: Path, entrypoint: str, arguments: list[str]) -> tuple[int, str]:
+def _load_build_env_vars(project_id: str) -> dict[str, str]:
+    """Load decrypted project env vars ('all' first, then 'production' overrides)."""
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT key, encrypted_value, environment
+            FROM environment_variables
+            WHERE project_id = ? AND environment IN ('all', 'production')
+            """,
+            (project_id,),
+        ).fetchall()
+    resolved: dict[str, str] = {}
+    ordered = sorted(rows, key=lambda item: 0 if item["environment"] == "all" else 1)
+    for row in ordered:
+        value = decrypt_secret(row["encrypted_value"])
+        if any(ch in value for ch in ("\n", "\r", "\x00")):
+            raise BuildFailure(
+                f"Stored environment variable '{row['key']}' contains unsafe characters."
+            )
+        resolved[row["key"]] = value
+    return resolved
+
+
+def _docker_command(
+    build_id: str,
+    workspace: Path,
+    entrypoint: str,
+    arguments: list[str],
+    env_vars: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
     container_name = f"deployai-build-{build_id}"
     mount = f"type=bind,source={workspace.resolve()},target=/workspace"
+    extra_secrets = tuple(env_vars.values()) if env_vars else ()
+    env_file_path: Path | None = None
+    env_flags: list[str] = []
+    if env_vars:
+        fd, raw_path = tempfile.mkstemp(prefix=f"env-{build_id}-", suffix=".env", dir=WORKSPACES_DIR)
+        env_file_path = Path(raw_path)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for key, value in env_vars.items():
+                handle.write(f"{key}={value}\n")
+        env_flags = ["--env-file", str(env_file_path.resolve())]
+
     command = [
         "docker",
         "run",
@@ -279,6 +333,7 @@ def _docker_command(build_id: str, workspace: Path, entrypoint: str, arguments: 
         "COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
         "--env",
         "CI=true",
+        *env_flags,
         "--mount",
         mount,
         "--workdir",
@@ -297,6 +352,8 @@ def _docker_command(build_id: str, workspace: Path, entrypoint: str, arguments: 
             bufsize=0,
         )
     except OSError as exc:
+        if env_file_path is not None:
+            env_file_path.unlink(missing_ok=True)
         raise BuildFailure(f"Could not start Docker: {exc}") from exc
 
     chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
@@ -381,6 +438,8 @@ def _docker_command(build_id: str, workspace: Path, entrypoint: str, arguments: 
 
         process.wait(timeout=5)
     finally:
+        if env_file_path is not None:
+            env_file_path.unlink(missing_ok=True)
         if process.poll() is None:
             _stop_container(container_name)
             try:
@@ -412,11 +471,11 @@ def _docker_command(build_id: str, workspace: Path, entrypoint: str, arguments: 
     if timed_out:
         raise BuildFailure(
             f"Build stage exceeded the {DOCKER_TIMEOUT_SECONDS // 60}-minute time limit.",
-            log=text,
+            log=sanitize_log(text, extra_secrets=extra_secrets),
         )
     if resource_error:
-        raise BuildFailure(resource_error, log=text)
-    return process.returncode or 0, sanitize_log(text)
+        raise BuildFailure(resource_error, log=sanitize_log(text, extra_secrets=extra_secrets))
+    return process.returncode or 0, sanitize_log(text, extra_secrets=extra_secrets)
 
 
 def _stop_container(container_name: str) -> None:
@@ -452,21 +511,57 @@ def _parse_install_command(package_manager: str, command: str) -> tuple[str, lis
     return allowed[package_manager][command]
 
 
-def _run_container_stage(build_id: str, workspace: Path, stage: str, entrypoint: str, arguments: list[str]) -> None:
+def _run_container_stage(
+    build_id: str,
+    workspace: Path,
+    stage: str,
+    entrypoint: str,
+    arguments: list[str],
+    env_vars: Mapping[str, str] | None = None,
+) -> None:
+    extra_secrets = tuple(env_vars.values()) if env_vars else ()
     _begin_stage(build_id, stage)
     try:
-        exit_code, log_text = _docker_command(build_id, workspace, entrypoint, arguments)
+        exit_code, log_text = _docker_command(
+            build_id,
+            workspace,
+            entrypoint,
+            arguments,
+            env_vars=env_vars,
+        )
     except BuildCancelled:
         _finish_stage(build_id, stage, "cancelled", "Build cancelled by user.")
         raise
     except BuildFailure as exc:
-        _finish_stage(build_id, stage, "failed", exc.log, error=str(exc))
+        _finish_stage(
+            build_id,
+            stage,
+            "failed",
+            exc.log,
+            error=str(exc),
+            extra_secrets=extra_secrets,
+        )
         raise BuildFailure(str(exc), stage=stage, log=exc.log) from exc
     if exit_code:
         message = f"{stage.title()} command failed with exit code {exit_code}."
-        _finish_stage(build_id, stage, "failed", log_text, exit_code=exit_code, error=message)
+        _finish_stage(
+            build_id,
+            stage,
+            "failed",
+            log_text,
+            exit_code=exit_code,
+            error=message,
+            extra_secrets=extra_secrets,
+        )
         raise BuildFailure(message, stage=stage, log=log_text)
-    _finish_stage(build_id, stage, "succeeded", log_text, exit_code=exit_code)
+    _finish_stage(
+        build_id,
+        stage,
+        "succeeded",
+        log_text,
+        exit_code=exit_code,
+        extra_secrets=extra_secrets,
+    )
 
 
 def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
@@ -474,6 +569,7 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
     project_id = build["project_id"]
     workspace: Path | None = None
     current_stage: str | None = None
+    secret_values: tuple[str, ...] = ()
     try:
         with connect() as connection:
             project = connection.execute(
@@ -506,6 +602,8 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
         workspace = Path(tempfile.mkdtemp(prefix=f"{build_id}-", dir=WORKSPACES_DIR))
         source_directory = workspace / "source"
         extract_project(data, source_directory, analysis.get("source_directory"))
+        env_vars = _load_build_env_vars(project_id)
+        secret_values = tuple(env_vars.values())
         _finish_stage(build_id, current_stage, "succeeded", "Source prepared in a disposable workspace.")
 
         package_manager = config.get("package_manager")
@@ -518,7 +616,14 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
                 raise BuildFailure(message, stage=current_stage)
             entrypoint, arguments = _parse_install_command(package_manager, config.get("install_command"))
             current_stage = "installing"
-            _run_container_stage(build_id, source_directory, current_stage, entrypoint, arguments)
+            _run_container_stage(
+                build_id,
+                source_directory,
+                current_stage,
+                entrypoint,
+                arguments,
+                env_vars=env_vars,
+            )
             if config.get("test_script"):
                 if not SCRIPT_NAME.fullmatch(config["test_script"]):
                     raise BuildFailure("The saved test script is invalid.")
@@ -531,7 +636,14 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
                         "run",
                         config["test_script"],
                     ]
-                _run_container_stage(build_id, source_directory, current_stage, entrypoint, arguments)
+                _run_container_stage(
+                    build_id,
+                    source_directory,
+                    current_stage,
+                    entrypoint,
+                    arguments,
+                    env_vars=env_vars,
+                )
             else:
                 _skip_stage(build_id, "testing", "No test script was selected.")
             if not config.get("build_script") or not SCRIPT_NAME.fullmatch(config["build_script"]):
@@ -541,7 +653,14 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
                 entrypoint, arguments = "npm", ["run", config["build_script"]]
             else:
                 entrypoint, arguments = "corepack", [package_manager, "run", config["build_script"]]
-            _run_container_stage(build_id, source_directory, current_stage, entrypoint, arguments)
+            _run_container_stage(
+                build_id,
+                source_directory,
+                current_stage,
+                entrypoint,
+                arguments,
+                env_vars=env_vars,
+            )
         else:
             _skip_stage(build_id, "installing", "Static HTML does not require dependency installation.")
             _skip_stage(build_id, "testing", "No test runner is configured for static HTML.")
@@ -594,7 +713,7 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
             if row and row["status"] == "running":
                 _finish_stage(build_id, current_stage, "cancelled", "Build cancelled by user.")
         _update_build(build_id, "cancelled")
-    except (BuildFailure, ArchiveValidationError, OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (BuildFailure, SecretCryptoError, ArchiveValidationError, OSError, ValueError, zipfile.BadZipFile) as exc:
         stage = exc.stage if isinstance(exc, BuildFailure) and exc.stage else current_stage
         if stage:
             with connect() as connection:
@@ -603,12 +722,29 @@ def _run_build(build: Mapping[str, Any], docker_ready: bool) -> None:
                     (build_id, stage),
                 ).fetchone()
             if row and row["status"] == "running":
-                _finish_stage(build_id, stage, "failed", error=str(exc))
-        _update_build(build_id, "failed", str(exc))
+                _finish_stage(
+                    build_id,
+                    stage,
+                    "failed",
+                    error=str(exc),
+                    extra_secrets=secret_values,
+                )
+        _update_build(build_id, "failed", str(exc), extra_secrets=secret_values)
     except Exception as exc:
         if current_stage:
-            _finish_stage(build_id, current_stage, "failed", error=f"Unexpected worker error: {exc}")
-        _update_build(build_id, "failed", f"Unexpected worker error: {exc}")
+            _finish_stage(
+                build_id,
+                current_stage,
+                "failed",
+                error=f"Unexpected worker error: {exc}",
+                extra_secrets=secret_values,
+            )
+        _update_build(
+            build_id,
+            "failed",
+            f"Unexpected worker error: {exc}",
+            extra_secrets=secret_values,
+        )
     finally:
         if workspace and workspace.exists():
             shutil.rmtree(workspace, ignore_errors=True)
