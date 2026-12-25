@@ -7,6 +7,7 @@ import type {
   AIProvider,
   AIStatus,
   BuildConfig,
+  BuildConfigSuggestion,
   CloudflareStatus,
   DeploymentEnvironment,
   DomainRecord,
@@ -27,6 +28,7 @@ type ProjectWorkbenchProps = {
   aiBusyKey: string | null;
   aiResults: Record<string, string>;
   aiErrors: Record<string, string>;
+  aiSuggestions: Record<string, BuildConfigSuggestion>;
   buildingProject: string | null;
   deployingBuild: string | null;
   rollingBackId: string | null;
@@ -63,6 +65,8 @@ type ProjectWorkbenchProps = {
   onDeleteProject: (projectId: string) => Promise<void>;
   onRequestSummary: (projectId: string) => void;
   onRequestDiagnosis: (buildId: string) => void;
+  onRequestConfigSuggestion: (buildId: string) => void;
+  onApplySuggestedConfig: (projectId: string, config: BuildConfig) => Promise<void>;
 };
 
 export function ProjectWorkbench({
@@ -73,6 +77,7 @@ export function ProjectWorkbench({
   aiBusyKey,
   aiResults,
   aiErrors,
+  aiSuggestions,
   buildingProject,
   deployingBuild,
   rollingBackId,
@@ -96,6 +101,8 @@ export function ProjectWorkbench({
   onDeleteProject,
   onRequestSummary,
   onRequestDiagnosis,
+  onRequestConfigSuggestion,
+  onApplySuggestedConfig,
 }: ProjectWorkbenchProps) {
   const [tab, setTab] = useState<WorkbenchTab>("overview");
   const [uploadingSource, setUploadingSource] = useState(false);
@@ -717,10 +724,13 @@ export function ProjectWorkbench({
           aiBusyKey={aiBusyKey}
           aiResults={aiResults}
           aiErrors={aiErrors}
+          aiSuggestions={aiSuggestions}
           downloadingBuild={downloadingBuild}
           onCancelBuild={(id) => void onCancelBuild(id)}
           onDownloadArtifact={(id, url) => void onDownloadArtifact(id, url)}
           onRequestDiagnosis={onRequestDiagnosis}
+          onRequestConfigSuggestion={onRequestConfigSuggestion}
+          onApplySuggestedConfig={onApplySuggestedConfig}
         />
       )}
 

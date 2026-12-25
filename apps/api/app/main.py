@@ -11,9 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .ai_assistant import (
@@ -21,6 +21,7 @@ from .ai_assistant import (
     AIUnavailableError,
     diagnose_build,
     provider_status,
+    suggest_build_config,
     summarize_project,
 )
 from .auth import current_owner_id, validate_auth_configuration
@@ -42,6 +43,8 @@ from .cloudflare import (
 )
 from .crypto import SecretCryptoError, decrypt_secret, encrypt_secret, mask_secret
 from .github_import import GitHubImportError, download_public_repository
+from .rate_limit import enforce_rate_limit
+from .retention import cleanup_old_build_files
 from .storage import (
     ARTIFACTS_DIR,
     BUILD_SOURCES_DIR,
@@ -69,7 +72,7 @@ app.add_middleware(
     allow_origins=web_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 
@@ -445,6 +448,75 @@ def _store_project_source(
     return safe_filename, config
 
 
+def _normalize_idempotency_key(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 128 or any(ord(ch) < 32 for ch in cleaned):
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
+    return cleaned
+
+
+def _request_fingerprint(payload: object) -> str:
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _lookup_idempotency(
+    connection,
+    owner_id: str,
+    scope: str,
+    idempotency_key: str,
+    fingerprint: str,
+) -> dict | None:
+    row = connection.execute(
+        """
+        SELECT request_hash, response_json
+        FROM idempotency_keys
+        WHERE owner_id = ? AND scope = ? AND idempotency_key = ?
+        """,
+        (owner_id, scope, idempotency_key),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["request_hash"] != fingerprint:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency-Key was already used with a different request payload.",
+        )
+    return json.loads(row["response_json"])
+
+
+def _store_idempotency(
+    connection,
+    owner_id: str,
+    scope: str,
+    idempotency_key: str,
+    fingerprint: str,
+    response_body: dict,
+    status_code: int,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO idempotency_keys
+            (owner_id, scope, idempotency_key, request_hash, response_json, status_code, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, scope, idempotency_key) DO NOTHING
+        """,
+        (
+            owner_id,
+            scope,
+            idempotency_key,
+            fingerprint,
+            json.dumps(response_body),
+            status_code,
+            utc_now(),
+        ),
+    )
+
+
 @app.put("/api/v1/projects/{project_id}/source")
 async def upload_source(
     project_id: str,
@@ -453,6 +525,7 @@ async def upload_source(
     owner_id: str = Depends(current_owner_id),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("upload", owner_id)
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
@@ -503,6 +576,7 @@ def import_github_project(
     owner_id: str = Depends(current_owner_id),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("upload", owner_id)
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Project name cannot be blank.")
@@ -699,19 +773,37 @@ def _enqueue_build_locked(
 
 
 @app.post("/api/v1/projects/{project_id}/builds", status_code=202)
-def create_build(project_id: str, owner_id: str = Depends(current_owner_id)) -> dict:
+def create_build(
+    project_id: str,
+    owner_id: str = Depends(current_owner_id),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     _initialize()
+    enforce_rate_limit("build", owner_id)
+    idem_key = _normalize_idempotency_key(idempotency_key)
+    fingerprint = _request_fingerprint({"project_id": project_id})
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
         connection.begin_write()
+        if idem_key:
+            cached = _lookup_idempotency(
+                connection, owner_id, "build.create", idem_key, fingerprint
+            )
+            if cached is not None:
+                return cached
         project = connection.execute(
             "SELECT * FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE",
             (project_id, owner_id),
         ).fetchone()
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
-        return _enqueue_build_locked(connection, project)
+        result = _enqueue_build_locked(connection, project)
+        if idem_key:
+            _store_idempotency(
+                connection, owner_id, "build.create", idem_key, fingerprint, result, 202
+            )
+        return result
 
 
 @app.get("/api/v1/builds/{build_id}")
@@ -746,6 +838,7 @@ def create_ai_summary(
     owner_id: str = Depends(current_owner_id),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("ai", owner_id)
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Project not found.")
     with connect() as connection:
@@ -784,6 +877,7 @@ def create_ai_diagnosis(
     owner_id: str = Depends(current_owner_id),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("ai", owner_id)
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     with connect() as connection:
@@ -817,6 +911,95 @@ def create_ai_diagnosis(
     except AIRequestError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"provider": payload.provider, "diagnosis": diagnosis}
+
+
+@app.post("/api/v1/builds/{build_id}/ai/suggest-config")
+def create_ai_config_suggestion(
+    build_id: str,
+    payload: AIRequest,
+    owner_id: str = Depends(current_owner_id),
+) -> dict:
+    _initialize()
+    enforce_rate_limit("ai", owner_id)
+    if not _valid_project_id(build_id):
+        raise HTTPException(status_code=404, detail="Build not found.")
+    with connect() as connection:
+        build = connection.execute(
+            """
+            SELECT b.*, p.source_path AS project_source_path
+            FROM builds b
+            JOIN projects p ON p.id = b.project_id
+            WHERE b.id = ? AND p.owner_id = ?
+            """,
+            (build_id, owner_id),
+        ).fetchone()
+        if build is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        if build["status"] != "failed":
+            raise HTTPException(
+                status_code=409,
+                detail="AI configuration repair suggestions are available for failed builds only.",
+            )
+        stages = connection.execute(
+            "SELECT * FROM build_stages WHERE build_id = ? ORDER BY id", (build_id,)
+        ).fetchall()
+    if not build["analysis_json"] or not build["config_json"]:
+        raise HTTPException(
+            status_code=409,
+            detail="This build is missing its analysis or configuration snapshot.",
+        )
+    source_file = build["source_path"] or build["project_source_path"]
+    if not source_file or not Path(source_file).is_file():
+        raise HTTPException(status_code=409, detail="Build source archive is unavailable.")
+
+    current_config = json.loads(build["config_json"])
+    try:
+        raw_suggestion = suggest_build_config(
+            json.loads(build["analysis_json"]),
+            current_config,
+            dict(build),
+            [dict(stage) for stage in stages],
+            payload.provider,
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AIRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    try:
+        validated = validate_config(
+            Path(source_file).read_bytes(),
+            {
+                "install_command": raw_suggestion.get("install_command"),
+                "build_script": raw_suggestion.get("build_script"),
+                "test_script": raw_suggestion.get("test_script"),
+                "output_directory": raw_suggestion.get("output_directory"),
+            },
+        )
+    except (ArchiveValidationError, OSError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"AI proposed an unsafe or invalid configuration: {exc}",
+        ) from exc
+
+    return {
+        "provider": payload.provider,
+        "project_id": build["project_id"],
+        "rationale": raw_suggestion["rationale"],
+        "current_config": {
+            "install_command": current_config.get("install_command"),
+            "build_script": current_config.get("build_script"),
+            "test_script": current_config.get("test_script"),
+            "output_directory": current_config.get("output_directory"),
+        },
+        "suggested_config": {
+            "install_command": validated.get("install_command"),
+            "build_script": validated.get("build_script"),
+            "test_script": validated.get("test_script"),
+            "output_directory": validated.get("output_directory"),
+        },
+        "requires_user_approval": True,
+    }
 
 
 @app.post("/api/v1/builds/{build_id}/cancel")
@@ -853,17 +1036,29 @@ def create_deployment(
     build_id: str,
     payload: CreateDeployment,
     owner_id: str = Depends(current_owner_id),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("deploy", owner_id)
+    idem_key = _normalize_idempotency_key(idempotency_key)
     if not _valid_project_id(build_id):
         raise HTTPException(status_code=404, detail="Build not found.")
     try:
         project_name = validate_project_name(payload.project_name)
     except DeploymentFailure as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    fingerprint = _request_fingerprint(
+        {"build_id": build_id, "project_name": project_name, "environment": payload.environment}
+    )
 
     with connect() as connection:
         connection.begin_write()
+        if idem_key:
+            cached = _lookup_idempotency(
+                connection, owner_id, "deployment.create", idem_key, fingerprint
+            )
+            if cached is not None:
+                return cached
         build = connection.execute(
             """
             SELECT b.status, b.artifact_path FROM builds b
@@ -901,27 +1096,42 @@ def create_deployment(
             """,
             (deployment_id, build_id, project_name, deployment_branch, created_at),
         )
-    return {
-        "id": deployment_id,
-        "build_id": build_id,
-        "project_name": project_name,
-        "branch": deployment_branch,
-        "status": "queued",
-        "created_at": created_at,
-    }
+        result = {
+            "id": deployment_id,
+            "build_id": build_id,
+            "project_name": project_name,
+            "branch": deployment_branch,
+            "status": "queued",
+            "created_at": created_at,
+        }
+        if idem_key:
+            _store_idempotency(
+                connection, owner_id, "deployment.create", idem_key, fingerprint, result, 202
+            )
+    return result
 
 
 @app.post("/api/v1/deployments/{deployment_id}/rollback", status_code=202)
 def rollback_deployment(
     deployment_id: str,
     owner_id: str = Depends(current_owner_id),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     _initialize()
+    enforce_rate_limit("deploy", owner_id)
+    idem_key = _normalize_idempotency_key(idempotency_key)
+    fingerprint = _request_fingerprint({"deployment_id": deployment_id})
     if not _valid_project_id(deployment_id):
         raise HTTPException(status_code=404, detail="Deployment not found.")
 
     with connect() as connection:
         connection.begin_write()
+        if idem_key:
+            cached = _lookup_idempotency(
+                connection, owner_id, "deployment.rollback", idem_key, fingerprint
+            )
+            if cached is not None:
+                return cached
         target = connection.execute(
             """
             SELECT d.id, d.build_id, d.project_name, d.branch, d.status AS deployment_status,
@@ -1000,15 +1210,20 @@ def rollback_deployment(
                 "branch": target["branch"],
             },
         )
-    return {
-        "id": new_deployment_id,
-        "build_id": target["build_id"],
-        "project_name": target["project_name"],
-        "branch": target["branch"],
-        "status": "queued",
-        "created_at": created_at,
-        "rollback_from_deployment_id": deployment_id,
-    }
+        result = {
+            "id": new_deployment_id,
+            "build_id": target["build_id"],
+            "project_name": target["project_name"],
+            "branch": target["branch"],
+            "status": "queued",
+            "created_at": created_at,
+            "rollback_from_deployment_id": deployment_id,
+        }
+        if idem_key:
+            _store_idempotency(
+                connection, owner_id, "deployment.rollback", idem_key, fingerprint, result, 202
+            )
+    return result
 
 
 @app.delete("/api/v1/projects/{project_id}/sites/{pages_project_name}")
@@ -1722,6 +1937,7 @@ async def receive_github_webhook(project_id: str, request: Request) -> dict:
     _initialize()
     if not _valid_project_id(project_id):
         raise HTTPException(status_code=404, detail="Webhook endpoint not found.")
+    enforce_rate_limit("webhook", project_id)
 
     body = bytearray()
     async for chunk in request.stream():
@@ -1876,6 +2092,20 @@ async def receive_github_webhook(project_id: str, request: Request) -> dict:
         "commit_sha": final_sha,
         "build": queued_build,
     }
+
+
+@app.post("/api/v1/system/cleanup")
+def run_owner_storage_cleanup(owner_id: str = Depends(current_owner_id)) -> dict:
+    _initialize()
+    stats = cleanup_old_build_files(owner_id=owner_id)
+    with connect() as connection:
+        record_audit_event(
+            connection,
+            owner_id,
+            "system.cleanup",
+            metadata=stats,
+        )
+    return stats
 
 
 @app.get("/api/v1/builds/{build_id}/artifacts")

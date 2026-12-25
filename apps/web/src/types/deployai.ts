@@ -19,6 +19,15 @@ export type BuildConfig = {
   updated_at?: string;
 };
 
+export type BuildConfigSuggestion = {
+  provider: AIProvider;
+  project_id: string;
+  rationale: string;
+  current_config: BuildConfig;
+  suggested_config: BuildConfig;
+  requires_user_approval: boolean;
+};
+
 export type BuildStage = {
   name: string;
   status: string;

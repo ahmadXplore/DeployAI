@@ -3,7 +3,14 @@
 import { useEffect, useState } from "react";
 
 import { formatStageName, formatTimestamp } from "@/lib/api";
-import type { AIProvider, AIStatus, Build, BuildStage } from "@/types/deployai";
+import type {
+  AIProvider,
+  AIStatus,
+  Build,
+  BuildConfig,
+  BuildConfigSuggestion,
+  BuildStage,
+} from "@/types/deployai";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 const PIPELINE_STAGES = [
@@ -22,10 +29,13 @@ type PipelineStepperProps = {
   aiBusyKey: string | null;
   aiResults: Record<string, string>;
   aiErrors: Record<string, string>;
+  aiSuggestions: Record<string, BuildConfigSuggestion>;
   downloadingBuild: string | null;
   onCancelBuild: (buildId: string) => void;
   onDownloadArtifact: (buildId: string, artifactUrl: string) => void;
   onRequestDiagnosis: (buildId: string) => void;
+  onRequestConfigSuggestion: (buildId: string) => void;
+  onApplySuggestedConfig: (projectId: string, config: BuildConfig) => Promise<void>;
 };
 
 export function PipelineStepper({
@@ -35,14 +45,18 @@ export function PipelineStepper({
   aiBusyKey,
   aiResults,
   aiErrors,
+  aiSuggestions,
   downloadingBuild,
   onCancelBuild,
   onDownloadArtifact,
   onRequestDiagnosis,
+  onRequestConfigSuggestion,
+  onApplySuggestedConfig,
 }: PipelineStepperProps) {
   const [selectedBuildId, setSelectedBuildId] = useState<string>(builds[0]?.id ?? "");
   const [selectedStageName, setSelectedStageName] = useState<string>(PIPELINE_STAGES[0]);
   const [copied, setCopied] = useState(false);
+  const [applyingSuggestion, setApplyingSuggestion] = useState(false);
 
   const activeBuild = builds.find((b) => b.id === selectedBuildId) ?? builds[0] ?? null;
 
@@ -309,27 +323,101 @@ export function PipelineStepper({
                   : "Analyzes sanitized log excerpts locally using Ollama."}
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={aiBusyKey !== null || !aiStatus[aiProvider].configured}
-              onClick={() => onRequestDiagnosis(activeBuild.id)}
-            >
-              {aiBusyKey === `build-${activeBuild.id}`
-                ? "Diagnosing…"
-                : `Diagnose with ${aiProvider === "ollama" ? "Ollama" : "Groq"}`}
-            </button>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={aiBusyKey !== null || !aiStatus[aiProvider].configured}
+                onClick={() => onRequestConfigSuggestion(activeBuild.id)}
+              >
+                {aiBusyKey === `suggest-${activeBuild.id}`
+                  ? "Analyzing fix…"
+                  : "Suggest config fix"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={aiBusyKey !== null || !aiStatus[aiProvider].configured}
+                onClick={() => onRequestDiagnosis(activeBuild.id)}
+              >
+                {aiBusyKey === `build-${activeBuild.id}`
+                  ? "Diagnosing…"
+                  : `Diagnose with ${aiProvider === "ollama" ? "Ollama" : "Groq"}`}
+              </button>
+            </div>
           </div>
 
-          {aiErrors[`build-${activeBuild.id}`] && (
+          {(aiErrors[`build-${activeBuild.id}`] || aiErrors[`suggest-${activeBuild.id}`]) && (
             <div className="banner banner-error" style={{ marginTop: 10, marginBottom: 0 }}>
-              {aiErrors[`build-${activeBuild.id}`]}
+              {aiErrors[`build-${activeBuild.id}`] || aiErrors[`suggest-${activeBuild.id}`]}
             </div>
           )}
 
           {aiResults[`build-${activeBuild.id}`] && (
             <div className="ai-box">
               <MarkdownRenderer content={aiResults[`build-${activeBuild.id}`]} />
+            </div>
+          )}
+
+          {aiSuggestions[activeBuild.id] && (
+            <div className="ai-box" style={{ marginTop: 12 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  marginBottom: 8,
+                }}
+              >
+                <strong style={{ fontSize: 13 }}>
+                  Validated Config Proposal (Requires Approval)
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-signal btn-sm"
+                  disabled={applyingSuggestion}
+                  onClick={async () => {
+                    const suggestion = aiSuggestions[activeBuild.id];
+                    setApplyingSuggestion(true);
+                    try {
+                      await onApplySuggestedConfig(
+                        suggestion.project_id,
+                        suggestion.suggested_config,
+                      );
+                    } finally {
+                      setApplyingSuggestion(false);
+                    }
+                  }}
+                >
+                  {applyingSuggestion ? "Applying…" : "Apply suggested config"}
+                </button>
+              </div>
+              <p className="hint" style={{ marginTop: 0, marginBottom: 10 }}>
+                {aiSuggestions[activeBuild.id].rationale}
+              </p>
+              <div className="kv-list">
+                {(
+                  [
+                    ["Install command", "install_command"],
+                    ["Build script", "build_script"],
+                    ["Test script", "test_script"],
+                    ["Output directory", "output_directory"],
+                  ] as const
+                ).map(([label, field]) => {
+                  const before = aiSuggestions[activeBuild.id].current_config[field] ?? "—";
+                  const after = aiSuggestions[activeBuild.id].suggested_config[field] ?? "—";
+                  return (
+                    <div className="kv-row" key={field}>
+                      <span>{label}</span>
+                      <code>
+                        {before === after ? after : `${before}  →  ${after}`}
+                      </code>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

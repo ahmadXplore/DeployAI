@@ -23,6 +23,7 @@ type SystemStatusViewProps = {
     label: string,
   ) => Promise<void>;
   onRevokeConnection: (connectionId: string) => Promise<void>;
+  onRunCleanup: () => Promise<void>;
   aiStatus: AIStatus;
   aiProvider: AIProvider;
   onChangeAIProvider: (provider: AIProvider) => void;
@@ -37,6 +38,7 @@ export function SystemStatusView({
   providerConnections,
   onConnectCloudflare,
   onRevokeConnection,
+  onRunCleanup,
   aiStatus,
   aiProvider,
   onChangeAIProvider,
@@ -52,6 +54,7 @@ export function SystemStatusView({
   const [cfError, setCfError] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [cleaningStorage, setCleaningStorage] = useState(false);
 
   async function handleConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -155,6 +158,27 @@ export function SystemStatusView({
           <p className="hint" style={{ marginTop: 12 }}>
             Worker status detail: {workerStatus.message}
           </p>
+
+          <div style={{ marginTop: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <span className="hint" style={{ margin: 0 }}>
+              Prune old source snapshots &amp; artifacts beyond latest 10 builds/project:
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={cleaningStorage}
+              onClick={async () => {
+                setCleaningStorage(true);
+                try {
+                  await onRunCleanup();
+                } finally {
+                  setCleaningStorage(false);
+                }
+              }}
+            >
+              {cleaningStorage ? "Cleaning…" : "Clean up old artifacts"}
+            </button>
+          </div>
         </div>
 
         <div className="panel">

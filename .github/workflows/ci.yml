@@ -1,0 +1,47 @@
+name: DeployAI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    name: FastAPI Control Plane & Worker Tests
+    runs-on: ubuntu-latest
+    env:
+      DEPLOYAI_AUTH_MODE: local
+      DATABASE_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/api/requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r apps/api/requirements.txt
+      - name: Run unit and API tests
+        working-directory: apps/api
+        run: python -m unittest discover -s tests -v
+
+  frontend-build:
+    name: Next.js Dashboard Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: TypeScript check
+        working-directory: apps/web
+        run: npx tsc --noEmit
+      - name: Next.js production build
+        working-directory: apps/web
+        run: npm run build

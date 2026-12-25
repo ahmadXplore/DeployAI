@@ -18,6 +18,7 @@ from .analyzer import ArchiveValidationError, analyze_zip
 from .build_files import MAX_LOG_BYTES, create_artifact, extract_project, sanitize_log
 from .cloudflare import DeploymentFailure, deploy_artifact, verify_deployment_url
 from .crypto import SecretCryptoError, decrypt_secret
+from .retention import cleanup_old_build_files
 from .storage import ARTIFACTS_DIR, WORKSPACES_DIR, connect, initialize, utc_now
 
 
@@ -869,12 +870,19 @@ def _run_loop(once: bool) -> None:
     _recover_interrupted_builds()
     _recover_interrupted_deployments()
     last_docker_check = 0.0
+    last_retention_check = time.monotonic()
     docker_ready = False
     docker_message = "Checking Docker engine."
     while True:
         if time.monotonic() - last_docker_check >= DOCKER_CHECK_INTERVAL_SECONDS:
             docker_ready, docker_message = docker_available()
             last_docker_check = time.monotonic()
+        if time.monotonic() - last_retention_check >= 3600:
+            try:
+                cleanup_old_build_files()
+            except Exception:
+                pass
+            last_retention_check = time.monotonic()
         state = "ready" if docker_ready else "docker_unavailable"
         _set_worker_status(state, docker_message)
         build = _claim_build()

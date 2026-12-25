@@ -312,6 +312,20 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                owner_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (owner_id, scope, idempotency_key)
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS audit_events (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -352,6 +366,9 @@ def _initialize_sqlite() -> None:
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS webhook_deliveries_project ON webhook_deliveries(project_id, received_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys(created_at DESC)"
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)"
@@ -511,6 +528,18 @@ def _initialize_postgres() -> None:
                 received_at TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                owner_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (owner_id, scope, idempotency_key)
+            )
+            """,
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'local-development-owner'",
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS repository_url TEXT",
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_branch TEXT",
@@ -533,6 +562,7 @@ def _initialize_postgres() -> None:
             "CREATE INDEX IF NOT EXISTS env_vars_project_created ON environment_variables(project_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS provider_connections_owner ON provider_connections(owner_id, provider)",
             "CREATE INDEX IF NOT EXISTS webhook_deliveries_project ON webhook_deliveries(project_id, received_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS audit_events_owner_created ON audit_events(owner_id, created_at DESC)",
         )
         for statement in statements:

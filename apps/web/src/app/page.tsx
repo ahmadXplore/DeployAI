@@ -15,13 +15,14 @@ import {
 import { SystemStatusView } from "@/components/SystemStatusView";
 import { ToastViewport, type ToastItem, type ToastTone } from "@/components/ToastViewport";
 import { Topbar } from "@/components/Topbar";
-import { API_URL, apiFetch, readErrorDetail } from "@/lib/api";
+import { API_URL, apiFetch, createIdempotencyKey, readErrorDetail } from "@/lib/api";
 import { authClient } from "@/lib/auth/client";
 import type {
   AIProvider,
   AIStatus,
   AuditEvent,
   BuildConfig,
+  BuildConfigSuggestion,
   CloudflareStatus,
   DeploymentEnvironment,
   EnvVarScope,
@@ -73,6 +74,7 @@ export default function Home() {
   const [aiBusyKey, setAIBusyKey] = useState<string | null>(null);
   const [aiResults, setAIResults] = useState<Record<string, string>>({});
   const [aiErrors, setAIErrors] = useState<Record<string, string>>({});
+  const [aiSuggestions, setAISuggestions] = useState<Record<string, BuildConfigSuggestion>>({});
 
   const [buildingProject, setBuildingProject] = useState<string | null>(null);
   const [deployingBuild, setDeployingBuild] = useState<string | null>(null);
@@ -149,6 +151,7 @@ export default function Home() {
     setDrawerOpen(false);
     setAIResults({});
     setAIErrors({});
+    setAISuggestions({});
     setAIBusyKey(null);
     setUserEmail("");
     setIdleRemainingSec(null);
@@ -708,6 +711,7 @@ export default function Home() {
     try {
       const response = await apiFetch(`${API_URL}/api/v1/projects/${projectId}/builds`, {
         method: "POST",
+        headers: { "Idempotency-Key": createIdempotencyKey() },
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
       notifyToast(
@@ -799,7 +803,10 @@ export default function Home() {
     try {
       const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/deployments`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": createIdempotencyKey(),
+        },
         body: JSON.stringify({ project_name: projectName, environment }),
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
@@ -832,6 +839,7 @@ export default function Home() {
     try {
       const response = await apiFetch(`${API_URL}/api/v1/deployments/${deploymentId}/rollback`, {
         method: "POST",
+        headers: { "Idempotency-Key": createIdempotencyKey() },
       });
       if (!response.ok) throw new Error(await readErrorDetail(response));
       notifyToast(
@@ -1123,6 +1131,56 @@ export default function Home() {
     }
   }
 
+  async function requestAIConfigSuggestion(buildId: string) {
+    const key = `suggest-${buildId}`;
+    setAIBusyKey(key);
+    setAIErrors((prev) => ({ ...prev, [key]: "" }));
+    try {
+      const response = await apiFetch(`${API_URL}/api/v1/builds/${buildId}/ai/suggest-config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: aiProvider }),
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      const suggestion: BuildConfigSuggestion = await response.json();
+      setAISuggestions((prev) => ({ ...prev, [buildId]: suggestion }));
+      notifyToast(
+        "info",
+        "AI config proposal ready",
+        "Review the proposed changes and click Apply suggested config to save.",
+      );
+    } catch (reason) {
+      const message =
+        reason instanceof Error ? reason.message : "Could not generate a config suggestion.";
+      setAIErrors((prev) => ({ ...prev, [key]: message }));
+      setPromptModal({
+        tone: "error",
+        badge: "Error",
+        title: "Config suggestion failed",
+        message,
+      });
+    } finally {
+      setAIBusyKey(null);
+    }
+  }
+
+  async function runStorageCleanup() {
+    await withActionFeedback("Storage cleanup failed", async () => {
+      const response = await apiFetch(`${API_URL}/api/v1/system/cleanup`, {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error(await readErrorDetail(response));
+      const stats = await response.json();
+      setPromptModal({
+        tone: "success",
+        badge: "Done",
+        title: "Storage cleanup complete",
+        message: `Cleaned ${stats.cleaned_builds} old build(s) and removed ${stats.removed_files} expired archive file(s).`,
+      });
+      await refreshProjects();
+    });
+  }
+
   function handleNavigate(view: WorkspaceView) {
     setActiveView(view);
     setSelectedProjectId(null);
@@ -1220,6 +1278,7 @@ export default function Home() {
               aiBusyKey={aiBusyKey}
               aiResults={aiResults}
               aiErrors={aiErrors}
+              aiSuggestions={aiSuggestions}
               buildingProject={buildingProject}
               deployingBuild={deployingBuild}
               rollingBackId={rollingBackId}
@@ -1255,6 +1314,8 @@ export default function Home() {
                   "diagnosis",
                 )
               }
+              onRequestConfigSuggestion={(id) => void requestAIConfigSuggestion(id)}
+              onApplySuggestedConfig={saveBuildConfig}
             />
           ) : activeView === "projects" ? (
             <div className="animate-in">
@@ -1418,6 +1479,7 @@ export default function Home() {
               providerConnections={providerConnections}
               onConnectCloudflare={connectCloudflareAccount}
               onRevokeConnection={revokeProviderConnection}
+              onRunCleanup={runStorageCleanup}
               aiStatus={aiStatus}
               aiProvider={aiProvider}
               onChangeAIProvider={setAIProvider}

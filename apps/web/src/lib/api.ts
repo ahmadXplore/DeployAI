@@ -26,9 +26,20 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
 
 export async function readErrorDetail(response: Response): Promise<string> {
   const payload = await response.json().catch(() => null);
-  return typeof payload?.detail === "string"
-    ? payload.detail
-    : `Request failed (${response.status}).`;
+  if (typeof payload?.detail === "string") {
+    return payload.detail;
+  }
+  if (payload?.detail && typeof payload.detail?.message === "string") {
+    return payload.detail.message;
+  }
+  return `Request failed (${response.status}).`;
+}
+
+export function createIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export function formatFramework(framework: string): string {
@@ -80,4 +91,19 @@ export function formatTimestamp(iso: string | null | undefined): string {
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+export function formatDuration(
+  startedAt: string | null | undefined,
+  finishedAt: string | null | undefined,
+): string {
+  if (!startedAt || !finishedAt) return "—";
+  const start = new Date(startedAt).getTime();
+  const end = new Date(finishedAt).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "—";
+  const totalSec = Math.round((end - start) / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${secs}s`;
 }
